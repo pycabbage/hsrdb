@@ -1,5 +1,6 @@
 //! Category 14: `world/` — Real named worlds (`world/areas/{world_id}.txt`), individual
-//! Data Bank Terms (`world/terms/{term_id}.txt`), individual Amphoreus Titans
+//! Data Bank Terms categorized by official `NounAtlas.Type`
+//! (`world/terms/{nouns,aeons,factions}/{term_id}.txt`), individual Amphoreus Titans
 //! (`world/titans/{titan_id}.txt`), and global landmarks & exploration mechanics
 //! (`world/landmarks/{common,exploration}.txt`).
 //!
@@ -886,8 +887,148 @@ fn collect_prop_mapping_info_ids(val: &Value, target_ids: &HashSet<i64>, out: &m
     }
 }
 
-/// Extracts `world/terms/{term_id}.txt` — 1 file per Data Bank Term from `NounAtlas`,
-/// cleanly merging `NounAtlasChangeInfo` revisions into their base term document.
+/// Maps official `NounAtlas.Type` (`1`, `2`, `3`) to its clean path slug and subcategory.
+const fn noun_type_bucket(noun_type: i64) -> (&'static str, &'static str) {
+    match noun_type {
+        1 => ("nouns", "terms/nouns"),
+        2 => ("aeons", "terms/aeons"),
+        3 => ("factions", "terms/factions"),
+        _ => ("other", "terms/other"),
+    }
+}
+
+/// Resolves the `MainMissionID` referenced by an `AtlasUnlockData` row (`Type == 1` holds
+/// `MainMissionID`; `Type == 7` holds `SubMissionID`, where `SubMissionID / 100` is the
+/// owning `MainMissionID`).
+fn resolve_atlas_unlock_mission_id(
+    unlock_row: &Value,
+    main_missions_by_id: &HashMap<i64, &Value>,
+) -> Option<i64> {
+    let conds = unlock_row.field("Conditions").and_then(Value::as_list)?;
+    for cond in conds {
+        let cond_type = cond.field("Type").and_then(Value::as_i64).unwrap_or(0);
+        let raw_param = cond.field("Param").and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str()?.trim().parse::<i64>().ok())
+        });
+        let Some(param) = raw_param else {
+            continue;
+        };
+        if param <= 0 {
+            continue;
+        }
+        if cond_type == 7 {
+            let mm_id = param / 100;
+            if main_missions_by_id.contains_key(&mm_id) {
+                return Some(mm_id);
+            }
+        } else if main_missions_by_id.contains_key(&param) {
+            return Some(param);
+        } else {
+            let mm_id = param / 100;
+            if main_missions_by_id.contains_key(&mm_id) {
+                return Some(mm_id);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves `NounAtlas.Unlock` -> `AtlasUnlockData` + `AtlasUnlockTextmap`, expanding `#1` with
+/// the official `MainMission.Name` so zero raw `#1` placeholders leak.
+#[allow(clippy::too_many_arguments)]
+fn resolve_noun_unlock_info(
+    ctx: &LangContext<'_>,
+    unlock_id: i64,
+    atlas_unlock_data: &HashMap<i64, &Value>,
+    atlas_unlock_textmap: &HashMap<i64, &Value>,
+    main_missions_by_id: &HashMap<i64, &Value>,
+    doc_hashes: &mut BTreeSet<u64>,
+    source_files: &mut BTreeSet<String>,
+) -> (Option<i64>, String, String) {
+    if unlock_id <= 0 {
+        return (None, String::new(), String::new());
+    }
+    let repo = ctx.repo();
+    let mut mission_id = None;
+    let mut mission_name = String::new();
+    if let Some(&udata) = atlas_unlock_data.get(&unlock_id) {
+        if let Some(p) = repo.baked_path("AtlasUnlockData") {
+            source_files.insert(p.to_owned());
+        }
+        if let Some(mm_id) = resolve_atlas_unlock_mission_id(udata, main_missions_by_id) {
+            mission_id = Some(mm_id);
+            if let Some(&mm_row) = main_missions_by_id.get(&mm_id) {
+                for p in repo.baked_paths_with_ld("MainMission") {
+                    source_files.insert(p.to_owned());
+                }
+                mission_name = ctx
+                    .resolve_field(mm_row, "Name", doc_hashes)
+                    .map(|s| s.trim().to_owned())
+                    .unwrap_or_default();
+            }
+        }
+    }
+
+    let unlock_desc = if let Some(&tm_row) = atlas_unlock_textmap.get(&unlock_id) {
+        if let Some(p) = repo.baked_path("AtlasUnlockTextmap") {
+            source_files.insert(p.to_owned());
+        }
+        let resolved = if mission_name.is_empty() {
+            ctx.resolve_field(tm_row, "UnlockDesc", doc_hashes)
+        } else {
+            let params = [mission_name.as_str()];
+            ctx.resolve_field_with_params(
+                tm_row,
+                "UnlockDesc",
+                &ParamSpec::SingleStrs(&params),
+                doc_hashes,
+            )
+        };
+        resolved.map(|s| s.trim().to_owned()).unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    (mission_id, mission_name, unlock_desc)
+}
+
+/// Filters a full-snapshot revision string down to only novel paragraphs/lines not already
+/// present in `seen_lines`, preserving paragraph breaks and updating `seen_lines` afterward.
+fn filter_novel_revision_paragraphs(rev_text: &str, seen_lines: &mut HashSet<String>) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut new_keys: Vec<String> = Vec::new();
+    let mut pending_blank = false;
+
+    for raw_line in rev_text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if !kept.is_empty() {
+                pending_blank = true;
+            }
+            continue;
+        }
+        if seen_lines.contains(trimmed) {
+            continue;
+        }
+        if pending_blank && !kept.is_empty() {
+            kept.push("");
+        }
+        pending_blank = false;
+        kept.push(trimmed);
+        new_keys.push(trimmed.to_owned());
+    }
+
+    for k in new_keys {
+        seen_lines.insert(k);
+    }
+
+    kept.join("\n").trim().to_owned()
+}
+
+/// Extracts `world/terms/{nouns,aeons,factions}/{term_id}.txt` — 1 file per Data Bank Term from
+/// `NounAtlas`, routing by official `NounAtlas.Type`, joining `AtlasUnlockData`/`AtlasUnlockTextmap`,
+/// and deduplicating `NounAtlasChangeInfo` full-snapshot revisions.
 #[allow(clippy::too_many_lines)]
 fn extract_data_bank_terms(ctx: &LangContext<'_>) -> Vec<Document> {
     let repo = ctx.repo();
@@ -897,10 +1038,35 @@ fn extract_data_bank_terms(ctx: &LangContext<'_>) -> Vec<Document> {
     }
 
     let mut row_by_id: BTreeMap<i64, &Value> = BTreeMap::new();
+    let mut intro_row_by_type: HashMap<i64, &Value> = HashMap::new();
     for row in rows {
         let id = row.field("ID").and_then(Value::as_i64).unwrap_or(0);
         row_by_id.insert(id, row);
+        if row
+            .field("IsIntroPage")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            && let Some(ntype) = row.field("Type").and_then(Value::as_i64)
+        {
+            intro_row_by_type.insert(ntype, row);
+        }
     }
+
+    let atlas_unlock_data: HashMap<i64, &Value> = repo
+        .rows("AtlasUnlockData")
+        .iter()
+        .filter_map(|r| Some((r.field("UnlockID")?.as_i64()?, r)))
+        .collect();
+    let atlas_unlock_textmap: HashMap<i64, &Value> = repo
+        .rows("AtlasUnlockTextmap")
+        .iter()
+        .filter_map(|r| Some((r.field("UnlockID")?.as_i64()?, r)))
+        .collect();
+    let main_missions_by_id: HashMap<i64, &Value> = repo
+        .rows_with_ld("MainMission")
+        .into_iter()
+        .filter_map(|r| Some((r.field("MainMissionID")?.as_i64()?, r)))
+        .collect();
 
     let mut change_map: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut revision_targets: HashSet<i64> = HashSet::new();
@@ -940,7 +1106,17 @@ fn extract_data_bank_terms(ctx: &LangContext<'_>) -> Vec<Document> {
             emitted_ids.insert(cid);
         }
 
-        if let Some(doc) = build_term_document(ctx, base_id, base_row, &chain_ids, &row_by_id) {
+        if let Some(doc) = build_term_document(
+            ctx,
+            base_id,
+            base_row,
+            &chain_ids,
+            &row_by_id,
+            &intro_row_by_type,
+            &atlas_unlock_data,
+            &atlas_unlock_textmap,
+            &main_missions_by_id,
+        ) {
             docs.push(doc);
         }
     }
@@ -950,7 +1126,17 @@ fn extract_data_bank_terms(ctx: &LangContext<'_>) -> Vec<Document> {
         if emitted_ids.contains(&id) {
             continue;
         }
-        if let Some(doc) = build_term_document(ctx, id, row, &[id], &row_by_id) {
+        if let Some(doc) = build_term_document(
+            ctx,
+            id,
+            row,
+            &[id],
+            &row_by_id,
+            &intro_row_by_type,
+            &atlas_unlock_data,
+            &atlas_unlock_textmap,
+            &main_missions_by_id,
+        ) {
             docs.push(doc);
         }
     }
@@ -958,12 +1144,17 @@ fn extract_data_bank_terms(ctx: &LangContext<'_>) -> Vec<Document> {
     docs
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn build_term_document(
     ctx: &LangContext<'_>,
     base_id: i64,
     base_row: &Value,
     chain_ids: &[i64],
     row_by_id: &BTreeMap<i64, &Value>,
+    intro_row_by_type: &HashMap<i64, &Value>,
+    atlas_unlock_data: &HashMap<i64, &Value>,
+    atlas_unlock_textmap: &HashMap<i64, &Value>,
+    main_missions_by_id: &HashMap<i64, &Value>,
 ) -> Option<Document> {
     let repo = ctx.repo();
     let mut doc_hashes = BTreeSet::new();
@@ -981,10 +1172,37 @@ fn build_term_document(
         .lookup_atlas_name(ATLAS_TERMS_ID, &mut doc_hashes)
         .unwrap_or_default();
 
+    let noun_type = base_row.field("Type").and_then(Value::as_i64).unwrap_or(0);
+    let noun_type_name = intro_row_by_type
+        .get(&noun_type)
+        .and_then(|intro_row| ctx.resolve_field(intro_row, "NounTitle", &mut doc_hashes))
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    let is_intro_page = base_row
+        .field("IsIntroPage")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let sort_id = base_row.field("SortID").and_then(Value::as_i64);
+    let mut related_term_ids: Vec<i64> = Vec::new();
+    for &cid in chain_ids {
+        if let Some(&row) = row_by_id.get(&cid)
+            && let Some(list) = row.field("RelatedTerms").and_then(Value::as_list)
+        {
+            for v in list {
+                if let Some(tid) = v.as_i64()
+                    && !related_term_ids.contains(&tid)
+                {
+                    related_term_ids.push(tid);
+                }
+            }
+        }
+    }
+
     let mut title = ctx.resolve_title_field(base_row, "NounTitle", &mut doc_hashes);
     let mut unlock_descs: Vec<String> = Vec::new();
-    let mut sections: Vec<String> = Vec::new();
-    let mut seen_descs: HashSet<String> = HashSet::new();
+    let mut revisions_meta: Vec<serde_json::Value> = Vec::new();
+    let mut body = String::new();
+    let mut seen_lines: HashSet<String> = HashSet::new();
 
     for &cid in chain_ids {
         let Some(&row) = row_by_id.get(&cid) else {
@@ -998,26 +1216,81 @@ fn build_term_document(
             .resolve_field(row, "NounDesc", &mut doc_hashes)
             .map(|s| s.trim().to_owned())
             .unwrap_or_default();
-        let udesc = ctx
-            .resolve_field(row, "UnlockDesc", &mut doc_hashes)
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default();
+        let unlock_id = row.field("Unlock").and_then(Value::as_i64);
+        let (mission_id, mission_name, udesc) = unlock_id.map_or_else(
+            || (None, String::new(), String::new()),
+            |uid| {
+                resolve_noun_unlock_info(
+                    ctx,
+                    uid,
+                    atlas_unlock_data,
+                    atlas_unlock_textmap,
+                    main_missions_by_id,
+                    &mut doc_hashes,
+                    &mut source_files,
+                )
+            },
+        );
         if !udesc.is_empty() && !unlock_descs.iter().any(|x| x == &udesc) {
-            unlock_descs.push(udesc);
+            unlock_descs.push(udesc.clone());
         }
         if title.is_empty() && !rtitle.is_empty() {
             title.clone_from(&rtitle);
         }
-        if !rdesc.is_empty() && seen_descs.insert(rdesc.clone()) {
-            if cid != base_id && !rtitle.is_empty() && rtitle != title {
-                sections.push(format!("## {rtitle}\n{rdesc}"));
+
+        if cid == base_id {
+            if !rdesc.is_empty() {
+                for line in rdesc.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    seen_lines.insert(line.to_owned());
+                }
+                body.push_str(&rdesc);
+            }
+        } else {
+            revisions_meta.push(json!({
+                "noun_id": cid,
+                "title": rtitle,
+                "unlock_id": unlock_id,
+                "mission_id": mission_id,
+                "mission_name": mission_name,
+                "unlock_desc": udesc,
+            }));
+
+            let novel = filter_novel_revision_paragraphs(&rdesc, &mut seen_lines);
+            let title_changed = !rtitle.is_empty() && rtitle != title;
+            if novel.is_empty() && !title_changed {
+                continue;
+            }
+
+            if udesc.is_empty() {
+                if !body.is_empty() {
+                    body.push_str("\n\n---\n\n");
+                }
+                if title_changed {
+                    body.push_str("## ");
+                    body.push_str(&rtitle);
+                    if !novel.is_empty() {
+                        body.push('\n');
+                    }
+                }
+                body.push_str(&novel);
             } else {
-                sections.push(rdesc);
+                if !body.is_empty() {
+                    body.push_str("\n\n");
+                }
+                body.push_str("## ");
+                body.push_str(&udesc);
+                if title_changed {
+                    body.push_str("\n### ");
+                    body.push_str(&rtitle);
+                }
+                if !novel.is_empty() {
+                    body.push('\n');
+                    body.push_str(&novel);
+                }
             }
         }
     }
 
-    let body = sections.join("\n\n---\n\n");
     if body.trim().is_empty() || doc_hashes.is_empty() {
         return None;
     }
@@ -1027,15 +1300,22 @@ fn build_term_document(
         .copied()
         .filter(|&id| id != base_id)
         .collect();
-    let rel_path = format!("world/terms/{base_id}");
+    let (bucket_slug, subcategory) = noun_type_bucket(noun_type);
+    let rel_path = format!("world/terms/{bucket_slug}/{base_id}");
     Some(
-        Document::new(rel_path, Category::World, "terms", title, body)
+        Document::new(rel_path, Category::World, subcategory, title, body)
             .with_source_files(source_files)
             .with_referenced_hash64(doc_hashes)
             .with_primary_ids(json!({ "noun_id": base_id }))
             .with_details(json!({
                 "noun_id": base_id,
+                "noun_type": noun_type,
+                "noun_type_name": noun_type_name,
+                "is_intro_page": is_intro_page,
+                "sort_id": sort_id,
+                "related_term_ids": related_term_ids,
                 "revision_ids": revision_ids,
+                "revisions": revisions_meta,
                 "atlas_category_id": ATLAS_TERMS_ID,
                 "atlas_category_name": atlas_category_name,
                 "unlock_descs": unlock_descs,
@@ -1636,5 +1916,56 @@ mod tests {
             &worlds,
         );
         assert!(r_none.is_none());
+    }
+
+    #[test]
+    fn noun_type_buckets_and_atlas_unlock_mission_resolution() {
+        assert_eq!(noun_type_bucket(1), ("nouns", "terms/nouns"));
+        assert_eq!(noun_type_bucket(2), ("aeons", "terms/aeons"));
+        assert_eq!(noun_type_bucket(3), ("factions", "terms/factions"));
+        assert_eq!(noun_type_bucket(99), ("other", "terms/other"));
+
+        let dummy = Value::Null;
+        let mut missions = HashMap::new();
+        missions.insert(1_034_109, &dummy);
+        missions.insert(1_054_706, &dummy);
+
+        let type1 = Value::Obj(vec![(
+            "Conditions".to_owned(),
+            Value::List(vec![Value::Obj(vec![
+                ("Type".to_owned(), Value::Int(1)),
+                ("Param".to_owned(), Value::Str("1034109".to_owned())),
+            ])]),
+        )]);
+        assert_eq!(
+            resolve_atlas_unlock_mission_id(&type1, &missions),
+            Some(1_034_109)
+        );
+
+        let type7 = Value::Obj(vec![(
+            "Conditions".to_owned(),
+            Value::List(vec![Value::Obj(vec![
+                ("Type".to_owned(), Value::Int(7)),
+                ("Param".to_owned(), Value::Str("105470603".to_owned())),
+            ])]),
+        )]);
+        assert_eq!(
+            resolve_atlas_unlock_mission_id(&type7, &missions),
+            Some(1_054_706)
+        );
+    }
+
+    #[test]
+    fn filter_novel_revision_paragraphs_emits_only_changed_paragraphs() {
+        let mut seen: HashSet<String> = ["Intro", "Lord Ravager A", "Lord Ravager B (old)"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let rev = "Intro\n\nLord Ravager A\n\nLord Ravager B (updated)";
+        assert_eq!(
+            filter_novel_revision_paragraphs(rev, &mut seen),
+            "Lord Ravager B (updated)"
+        );
+        assert_eq!(filter_novel_revision_paragraphs(rev, &mut seen), "");
     }
 }

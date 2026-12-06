@@ -114,6 +114,31 @@ enum StoryGraphEvent {
 }
 
 #[derive(Debug, Clone)]
+struct SceneItem {
+    sid: Option<u32>,
+    line: String,
+    is_option: bool,
+}
+
+impl SceneItem {
+    const fn speech(sid: Option<u32>, line: String) -> Self {
+        Self {
+            sid,
+            line,
+            is_option: false,
+        }
+    }
+
+    const fn option(sid: Option<u32>, line: String) -> Self {
+        Self {
+            sid,
+            line,
+            is_option: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct ExtractedStoryGraph {
     baked_path: String,
     stem: String,
@@ -615,6 +640,8 @@ pub fn extract(ctx: &LangContext<'_>) -> Result<Vec<Document>, ExtractError> {
         let mut used_talk_table = false;
         let mut seen_scene_sigs: HashSet<Vec<String>> = HashSet::new();
         let mut mission_emitted_sids: HashSet<u32> = HashSet::new();
+        let mut mission_emitted_non_sid_lines: HashSet<String> = HashSet::new();
+        let mut mission_emitted_option_lines: HashSet<String> = HashSet::new();
         let mut scene_blocks: Vec<String> = Vec::new();
 
         if let Some(mm_graphs) = graphs_by_mm.get(&mm_id) {
@@ -623,7 +650,7 @@ pub fn extract(ctx: &LangContext<'_>) -> Result<Vec<Document>, ExtractError> {
                     perf_ids.insert(pid);
                 }
 
-                let mut scene_lines: Vec<String> = Vec::new();
+                let mut scene_items: Vec<SceneItem> = Vec::new();
                 let mut local_seen_sids: HashSet<u32> = HashSet::new();
                 let mut local_seen_hashes: HashSet<u64> = HashSet::new();
 
@@ -642,8 +669,7 @@ pub fn extract(ctx: &LangContext<'_>) -> Result<Vec<Document>, ExtractError> {
                                     &mut doc_hashes,
                                     &mut speakers,
                                 ) {
-                                    scene_lines.push(line);
-                                    mission_emitted_sids.insert(sid);
+                                    scene_items.push(SceneItem::speech(Some(sid), line));
                                     used_talk_table = true;
                                     used_task_graph = true;
                                     talk_cnt += 1;
@@ -653,6 +679,7 @@ pub fn extract(ctx: &LangContext<'_>) -> Result<Vec<Document>, ExtractError> {
                         StoryGraphEvent::OptionGroup(opts) => {
                             for opt in opts {
                                 let mut otxt = String::new();
+                                let mut opt_sid = None;
                                 if let Some(osid) = opt.sentence_id
                                     && let Some(&(_, tx_h64)) = talk_map.get(&osid)
                                     && let Some(s) = ctx.resolve_hash(tx_h64, &mut doc_hashes)
@@ -660,7 +687,7 @@ pub fn extract(ctx: &LangContext<'_>) -> Result<Vec<Document>, ExtractError> {
                                     let trimmed = s.trim();
                                     if !trimmed.is_empty() {
                                         trimmed.clone_into(&mut otxt);
-                                        mission_emitted_sids.insert(osid);
+                                        opt_sid = Some(osid);
                                         used_talk_table = true;
                                     }
                                 }
@@ -671,7 +698,8 @@ pub fn extract(ctx: &LangContext<'_>) -> Result<Vec<Document>, ExtractError> {
                                     s.trim().clone_into(&mut otxt);
                                 }
                                 if !otxt.is_empty() {
-                                    scene_lines.push(format!("- {otxt}"));
+                                    scene_items
+                                        .push(SceneItem::option(opt_sid, format!("- {otxt}")));
                                     choice_cnt += 1;
                                 }
                             }
@@ -687,8 +715,7 @@ pub fn extract(ctx: &LangContext<'_>) -> Result<Vec<Document>, ExtractError> {
                                     &mut doc_hashes,
                                     &mut speakers,
                                     &mut local_seen_sids,
-                                    &mut mission_emitted_sids,
-                                    &mut scene_lines,
+                                    &mut scene_items,
                                     &mut talk_cnt,
                                     &mut used_talk_table,
                                 );
@@ -704,7 +731,7 @@ pub fn extract(ctx: &LangContext<'_>) -> Result<Vec<Document>, ExtractError> {
                             if let Some(s) = ctx.resolve_hash(*h64, &mut doc_hashes) {
                                 let trimmed = s.trim();
                                 if !trimmed.is_empty() {
-                                    scene_lines.push(trimmed.to_owned());
+                                    scene_items.push(SceneItem::speech(None, trimmed.to_owned()));
                                 }
                             }
                         }
@@ -728,14 +755,22 @@ pub fn extract(ctx: &LangContext<'_>) -> Result<Vec<Document>, ExtractError> {
                             &mut doc_hashes,
                             &mut speakers,
                         ) {
-                            scene_lines.push(line);
-                            mission_emitted_sids.insert(sid);
+                            scene_items.push(SceneItem::speech(Some(sid), line));
                             used_talk_table = true;
                             used_anchored = true;
                             talk_cnt += 1;
                         }
                     }
                 }
+
+                // Deduplicate high-overlap repeat Act/DS scenes (>= 70% speech SIDs already emitted
+                // or option-only duplicate scenes) and collapse consecutive duplicate option runs
+                let scene_lines = filter_high_overlap_scene(
+                    &scene_items,
+                    &mut mission_emitted_sids,
+                    &mut mission_emitted_non_sid_lines,
+                    &mut mission_emitted_option_lines,
+                );
 
                 // Inline per-PerformanceID summary cleanly before its performance's dialogue
                 let mut scene_summary_lines = Vec::new();
@@ -1150,11 +1185,13 @@ pub fn extract(ctx: &LangContext<'_>) -> Result<Vec<Document>, ExtractError> {
         docs.push(chron_doc);
     }
 
-    // 10. Split truly standalone story graphs & matching unjoined PerformanceSkip/Replay/Recall
-    //     cleanly under `stories/unattached/{group_id}.txt` (NO 63,300-line misc_recaps mega-blob!)
+    // 10. Split truly standalone story graphs & matching unjoined PerformanceSkip/Replay/Recall,
+    //     routing world NPC PerformanceE dialogues cleanly into `conversations/npcs/{id}.txt` and
+    //     enriching remaining `stories/unattached/{group_id}.txt` with world/plane/speaker metadata.
     let (standalone_docs, consumed_unjoined_perf_idxs) = build_unattached_scene_group_docs(
         ctx,
         &talk_map,
+        &worlds_by_id,
         &standalone_graphs,
         &unjoined_perf_summaries,
         &mut emitted_sids,
@@ -2279,8 +2316,7 @@ fn emit_playable_timeline_events(
     doc_hashes: &mut BTreeSet<u64>,
     speakers: &mut BTreeSet<String>,
     local_seen_sids: &mut HashSet<u32>,
-    mission_emitted_sids: &mut HashSet<u32>,
-    scene_lines: &mut Vec<String>,
+    scene_items: &mut Vec<SceneItem>,
     talk_cnt: &mut usize,
     used_talk_table: &mut bool,
 ) -> usize {
@@ -2309,8 +2345,7 @@ fn emit_playable_timeline_events(
                         speakers,
                     )
                 {
-                    scene_lines.push(line);
-                    mission_emitted_sids.insert(*sentence_id);
+                    scene_items.push(SceneItem::speech(Some(*sentence_id), line));
                     *used_talk_table = true;
                     *talk_cnt += 1;
                     added += 1;
@@ -2322,8 +2357,7 @@ fn emit_playable_timeline_events(
                     && let Some(line) =
                         render_talk_line(ctx, talk_map, *sentence_id, None, doc_hashes, speakers)
                 {
-                    scene_lines.push(line);
-                    mission_emitted_sids.insert(*sentence_id);
+                    scene_items.push(SceneItem::speech(Some(*sentence_id), line));
                     *used_talk_table = true;
                     *talk_cnt += 1;
                     added += 1;
@@ -2347,15 +2381,15 @@ fn emit_playable_timeline_events(
                 match (name.is_empty(), title.is_empty()) {
                     (false, false) => {
                         speakers.insert(name.clone());
-                        scene_lines.push(format!("{name}: {title}"));
+                        scene_items.push(SceneItem::speech(None, format!("{name}: {title}")));
                         added += 1;
                     }
                     (false, true) => {
-                        scene_lines.push(name);
+                        scene_items.push(SceneItem::speech(None, name));
                         added += 1;
                     }
                     (true, false) => {
-                        scene_lines.push(title);
+                        scene_items.push(SceneItem::speech(None, title));
                         added += 1;
                     }
                     (true, true) => {}
@@ -2367,8 +2401,7 @@ fn emit_playable_timeline_events(
                     && let Some(line) =
                         render_talk_line(ctx, talk_map, *sdf_text_id, None, doc_hashes, speakers)
                 {
-                    scene_lines.push(line);
-                    mission_emitted_sids.insert(*sdf_text_id);
+                    scene_items.push(SceneItem::speech(Some(*sdf_text_id), line));
                     *used_talk_table = true;
                     *talk_cnt += 1;
                     added += 1;
@@ -2381,8 +2414,7 @@ fn emit_playable_timeline_events(
                         && let Some(line) =
                             render_talk_line(ctx, talk_map, cid, None, doc_hashes, speakers)
                     {
-                        scene_lines.push(line);
-                        mission_emitted_sids.insert(cid);
+                        scene_items.push(SceneItem::speech(Some(cid), line));
                         *used_talk_table = true;
                         *talk_cnt += 1;
                         added += 1;
@@ -2395,8 +2427,7 @@ fn emit_playable_timeline_events(
                     && let Some(line) =
                         render_talk_line(ctx, talk_map, *sentence_id, None, doc_hashes, speakers)
                 {
-                    scene_lines.push(line);
-                    mission_emitted_sids.insert(*sentence_id);
+                    scene_items.push(SceneItem::speech(Some(*sentence_id), line));
                     *used_talk_table = true;
                     *talk_cnt += 1;
                     added += 1;
@@ -2620,18 +2651,588 @@ fn collect_direct_sids_fast(val: &Value, talk_map: &HashMap<u32, (u64, u64)>, ou
     }
 }
 
-/// Splits standalone story graphs cleanly by folder / performance group under
-/// `stories/unattached/{group_id}.txt`, attaching matching unjoined `PerformanceSkip*` /
-/// `PerformanceReplay*` / `PerformanceRecallData` summaries directly into each group.
+/// Filters a scene's [`SceneItem`]s against already-emitted mission/group SIDs and option lines:
+/// - In high-overlap repeat-`Act`/`DS` mode (`>= 70%` of speech/non-option `TalkSentenceID`s were
+///   already emitted, OR an option-only scene whose options were all already emitted):
+///   - emits ONLY novel speech/narration lines and novel option lines (suppressing option lines
+///     already present in `emitted_option_lines`), AND
+///   - suppresses orphaned option-only blocks when no novel speech/narration lines accompany them.
+/// - Collapses consecutive duplicate option lines within any contiguous option run in the scene
+///   (e.g. duplicate back-to-back `PlayOptionTalk` nodes across parallel branches).
+/// - Always updates `emitted_sids`, `emitted_non_sid_lines`, and `emitted_option_lines` with all
+///   items seen in the scene (callers record all `doc_hashes` beforehand for 100% coverage).
+fn filter_high_overlap_scene(
+    scene_items: &[SceneItem],
+    emitted_sids: &mut HashSet<u32>,
+    emitted_non_sid_lines: &mut HashSet<String>,
+    emitted_option_lines: &mut HashSet<String>,
+) -> Vec<String> {
+    let mut total_speech_sids = 0usize;
+    let mut overlap_speech_sids = 0usize;
+    let mut has_any_speech = false;
+    let mut total_options = 0usize;
+    let mut overlap_options = 0usize;
+
+    for item in scene_items {
+        if item.is_option {
+            total_options += 1;
+            if emitted_option_lines.contains(&item.line)
+                || item.sid.is_some_and(|sid| emitted_sids.contains(&sid))
+            {
+                overlap_options += 1;
+            }
+        } else {
+            has_any_speech = true;
+            if let Some(sid) = item.sid {
+                total_speech_sids += 1;
+                if emitted_sids.contains(&sid) {
+                    overlap_speech_sids += 1;
+                }
+            }
+        }
+    }
+
+    let is_high_overlap = if total_speech_sids > 0 {
+        overlap_speech_sids.saturating_mul(10) >= total_speech_sids.saturating_mul(7)
+    } else if !has_any_speech && total_options > 0 {
+        overlap_options == total_options
+    } else {
+        false
+    };
+
+    let mut filtered: Vec<&SceneItem> = Vec::with_capacity(scene_items.len());
+    for item in scene_items {
+        if is_high_overlap {
+            let is_novel = if item.is_option {
+                !emitted_option_lines.contains(&item.line)
+                    && item.sid.is_none_or(|sid| !emitted_sids.contains(&sid))
+            } else {
+                match item.sid {
+                    Some(sid) => !emitted_sids.contains(&sid),
+                    None => !emitted_non_sid_lines.contains(&item.line),
+                }
+            };
+            if is_novel {
+                filtered.push(item);
+            }
+        } else {
+            filtered.push(item);
+        }
+    }
+
+    // In high-overlap repeat-Act/DS dedup mode, never emit an orphaned option-only block when no
+    // novel speech/narration lines accompany it.
+    if is_high_overlap && !filtered.iter().any(|item| !item.is_option) {
+        filtered.clear();
+    }
+
+    // Collapse duplicate option lines within any contiguous option run (e.g. duplicate
+    // back-to-back PlayOptionTalk nodes across parallel branches in the same Act/DS).
+    let mut out = Vec::with_capacity(filtered.len());
+    let mut run_seen_options: HashSet<&str> = HashSet::new();
+    for item in filtered {
+        if item.is_option {
+            if run_seen_options.insert(item.line.as_str()) {
+                out.push(item.line.clone());
+            }
+        } else {
+            run_seen_options.clear();
+            out.push(item.line.clone());
+        }
+    }
+
+    for item in scene_items {
+        if let Some(sid) = item.sid {
+            emitted_sids.insert(sid);
+        } else if !item.is_option {
+            emitted_non_sid_lines.insert(item.line.clone());
+        }
+        if item.is_option {
+            emitted_option_lines.insert(item.line.clone());
+        }
+    }
+
+    out
+}
+
+#[derive(Debug, Clone, Default)]
+struct UnattachedLocationInfo {
+    plane_id: u64,
+    floor_id: Option<u64>,
+    from_npc_dialogue_or_srg: bool,
+    npc_ids: BTreeSet<u64>,
+}
+
+struct UnattachedReverseIndex {
+    by_pid: HashMap<u64, UnattachedLocationInfo>,
+    by_group: HashMap<u64, UnattachedLocationInfo>,
+    perf_e_pids: HashSet<u64>,
+    perf_e_groups: HashSet<u64>,
+}
+
+/// Parses `(PlaneID, Option<FloorID>, Option<GroupID>)` from `NPCDialogue` or `SharedRuntimeGroup`
+/// paths such as:
+/// - `BakedConfig/Config/Level/NPCDialogue/P10304/F10304001_G124/DialogueMain_F10304001_G124_N400001_Peace.bytes`
+/// - `BakedConfig/Config/LevelOutput/SharedRuntimeGroup/Groups_P10304_F10304001/LevelGroup_P10304_F10304001_G124.bytes`
+fn parse_plane_floor_group_from_path(path: &str) -> Option<(u64, Option<u64>, Option<u64>)> {
+    let bytes = path.as_bytes();
+    let mut plane_id: Option<u64> = None;
+    let mut floor_id: Option<u64> = None;
+    let mut group_id: Option<u64> = None;
+
+    for i in 0..bytes.len() {
+        let prev_ok = i == 0 || bytes[i - 1] == b'/' || bytes[i - 1] == b'_';
+        if !prev_ok {
+            continue;
+        }
+        let tag = bytes[i];
+        if matches!(tag, b'P' | b'F' | b'G') {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start
+                && let Ok(num) = path[start..end].parse::<u64>()
+            {
+                match tag {
+                    b'P' if end - start >= 4 && plane_id.is_none() => plane_id = Some(num),
+                    b'F' if end - start >= 7 && floor_id.is_none() => floor_id = Some(num),
+                    b'G' if group_id.is_none() => group_id = Some(num),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let pid = plane_id.or_else(|| floor_id.map(|f| f / 1000))?;
+    Some((pid, floor_id, group_id))
+}
+
+fn merge_unattached_loc(
+    map: &mut HashMap<u64, UnattachedLocationInfo>,
+    key: u64,
+    plane_id: u64,
+    floor_id: Option<u64>,
+    from_npc_dialogue_or_srg: bool,
+    npc_ids: Option<&[u64]>,
+) {
+    let entry = map.entry(key).or_insert_with(|| UnattachedLocationInfo {
+        plane_id,
+        floor_id,
+        from_npc_dialogue_or_srg,
+        npc_ids: BTreeSet::new(),
+    });
+    if from_npc_dialogue_or_srg && !entry.from_npc_dialogue_or_srg {
+        entry.plane_id = plane_id;
+        entry.floor_id = floor_id;
+        entry.from_npc_dialogue_or_srg = true;
+    } else if from_npc_dialogue_or_srg == entry.from_npc_dialogue_or_srg {
+        // Deterministic lowest (plane_id, floor_id) tie-break
+        let new_key = (plane_id, floor_id.unwrap_or(u64::MAX));
+        let cur_key = (entry.plane_id, entry.floor_id.unwrap_or(u64::MAX));
+        if new_key < cur_key {
+            entry.plane_id = plane_id;
+            entry.floor_id = floor_id;
+        }
+    }
+    if let Some(nids) = npc_ids {
+        entry.npc_ids.extend(nids.iter().copied());
+    }
+}
+
+/// Reverse-indexes `Config/Level/NPCDialogue/`, `Config/LevelOutput/SharedRuntimeGroup/`,
+/// and `PerformanceC/D/E` (+LD) to map unattached `PerformanceID`s and numeric groups to
+/// their official `(PlaneID, FloorID)` and joinable `NPCID`s.
+#[allow(clippy::too_many_lines)]
+fn build_unattached_reverse_index(repo: &GameDataRepo<'_>) -> UnattachedReverseIndex {
+    struct ScanPath<'a> {
+        path: &'a str,
+        plane_id: u64,
+        floor_id: Option<u64>,
+        group_id: Option<u64>,
+        root_type: &'static str,
+    }
+    struct SrgHit {
+        plane_id: u64,
+        floor_id: Option<u64>,
+        group_id: Option<u64>,
+        pids: Vec<u64>,
+        npc_ids: Vec<u64>,
+    }
+    struct NpcDiagHit {
+        plane_id: u64,
+        floor_id: Option<u64>,
+        group_id: Option<u64>,
+        pids: Vec<u64>,
+    }
+
+    let mut perf_e_pids: HashSet<u64> = HashSet::new();
+    let mut perf_e_groups: HashSet<u64> = HashSet::new();
+    let mut by_pid: HashMap<u64, UnattachedLocationInfo> = HashMap::new();
+    let mut by_group: HashMap<u64, UnattachedLocationInfo> = HashMap::new();
+
+    // 1. Collect PerformanceE (+LD) IDs and PerformanceC/D/E (+LD) explicit PlaneID/FloorID
+    for stem in [
+        "PerformanceC",
+        "PerformanceCLD",
+        "PerformanceD",
+        "PerformanceDLD",
+        "PerformanceE",
+        "PerformanceELD",
+    ] {
+        let is_e = stem.starts_with("PerformanceE");
+        for row in repo.rows(stem) {
+            let Some(pid) = row.field("PerformanceID").and_then(Value::as_u64) else {
+                continue;
+            };
+            let folder_gid = row
+                .field("PerformancePath")
+                .and_then(Value::as_str)
+                .and_then(extract_mission_id_from_path)
+                .or_else(|| (pid >= 100).then_some(pid / 100));
+            if is_e {
+                perf_e_pids.insert(pid);
+                if let Some(gid) = folder_gid {
+                    perf_e_groups.insert(gid);
+                }
+            }
+            if let Some(plane_id) = row
+                .field("PlaneID")
+                .and_then(Value::as_u64)
+                .filter(|&p| p > 0)
+            {
+                let floor_id = row
+                    .field("FloorID")
+                    .and_then(Value::as_u64)
+                    .filter(|&f| f > 0);
+                merge_unattached_loc(&mut by_pid, pid, plane_id, floor_id, false, None);
+                if let Some(gid) = folder_gid {
+                    merge_unattached_loc(&mut by_group, gid, plane_id, floor_id, false, None);
+                }
+            }
+        }
+    }
+
+    // 2. Scan SharedRuntimeGroup in parallel for both (PlaneID, FloorID, GroupID) -> NPCIDs
+    //    and any direct TriggerPerformance PerformanceIDs.
+    let srg_paths: Vec<ScanPath<'_>> = repo
+        .iter_paths_with_prefix("Config/LevelOutput/SharedRuntimeGroup/")
+        .into_iter()
+        .filter_map(|p| {
+            let (plane_id, floor_id, group_id) = parse_plane_floor_group_from_path(p)?;
+            let root_type = infer_config_root_type(p)?;
+            Some(ScanPath {
+                path: p,
+                plane_id,
+                floor_id,
+                group_id,
+                root_type,
+            })
+        })
+        .collect();
+
+    let decoder = repo.decoder();
+    let srg_hits: Vec<SrgHit> = srg_paths
+        .par_iter()
+        .filter_map(|sp| {
+            let raw = repo.archive().get_by_path(sp.path).ok()??;
+            let val = decoder.decode_config_root(raw, sp.root_type).ok()?;
+            let mut pids = Vec::new();
+            collect_referenced_performance_ids(&val, &mut pids);
+            let mut npc_ids = Vec::new();
+            if let Some(npcs) = val.field("NPCList").and_then(Value::as_list) {
+                for npc in npcs {
+                    if let Some(nid) = npc.field("NPCID").and_then(Value::as_u64)
+                        && nid > 0
+                    {
+                        npc_ids.push(nid);
+                    }
+                }
+            }
+            (!pids.is_empty() || !npc_ids.is_empty()).then_some(SrgHit {
+                plane_id: sp.plane_id,
+                floor_id: sp.floor_id,
+                group_id: sp.group_id,
+                pids,
+                npc_ids,
+            })
+        })
+        .collect();
+
+    let mut srg_npcs_by_pfg: HashMap<(u64, u64, u64), Vec<u64>> = HashMap::new();
+    for hit in srg_hits {
+        if let (Some(fid), Some(gid)) = (hit.floor_id, hit.group_id)
+            && !hit.npc_ids.is_empty()
+        {
+            srg_npcs_by_pfg
+                .entry((hit.plane_id, fid, gid))
+                .or_default()
+                .extend(hit.npc_ids.iter().copied());
+        }
+        let npc_slice = (!hit.npc_ids.is_empty()).then_some(hit.npc_ids.as_slice());
+        for pid in hit.pids {
+            merge_unattached_loc(
+                &mut by_pid,
+                pid,
+                hit.plane_id,
+                hit.floor_id,
+                true,
+                npc_slice,
+            );
+            if pid >= 100 {
+                merge_unattached_loc(
+                    &mut by_group,
+                    pid / 100,
+                    hit.plane_id,
+                    hit.floor_id,
+                    true,
+                    npc_slice,
+                );
+            }
+        }
+    }
+
+    // 3. Scan Config/Level/NPCDialogue/ in parallel for TriggerPerformance / AddMenuItem PerformanceIDs
+    let npc_diag_paths: Vec<ScanPath<'_>> = repo
+        .iter_paths_with_prefix("Config/Level/NPCDialogue/")
+        .into_iter()
+        .filter_map(|p| {
+            let (plane_id, floor_id, group_id) = parse_plane_floor_group_from_path(p)?;
+            let root_type = infer_config_root_type(p)?;
+            Some(ScanPath {
+                path: p,
+                plane_id,
+                floor_id,
+                group_id,
+                root_type,
+            })
+        })
+        .collect();
+
+    let npc_diag_hits: Vec<NpcDiagHit> = npc_diag_paths
+        .par_iter()
+        .filter_map(|sp| {
+            let raw = repo.archive().get_by_path(sp.path).ok()??;
+            let val = decoder.decode_config_root(raw, sp.root_type).ok()?;
+            let mut pids = Vec::new();
+            collect_referenced_performance_ids(&val, &mut pids);
+            (!pids.is_empty()).then_some(NpcDiagHit {
+                plane_id: sp.plane_id,
+                floor_id: sp.floor_id,
+                group_id: sp.group_id,
+                pids,
+            })
+        })
+        .collect();
+
+    for hit in npc_diag_hits {
+        let npc_slice = hit
+            .floor_id
+            .zip(hit.group_id)
+            .and_then(|(fid, gid)| srg_npcs_by_pfg.get(&(hit.plane_id, fid, gid)))
+            .map(Vec::as_slice);
+        for pid in hit.pids {
+            merge_unattached_loc(
+                &mut by_pid,
+                pid,
+                hit.plane_id,
+                hit.floor_id,
+                true,
+                npc_slice,
+            );
+            if pid >= 100 {
+                merge_unattached_loc(
+                    &mut by_group,
+                    pid / 100,
+                    hit.plane_id,
+                    hit.floor_id,
+                    true,
+                    npc_slice,
+                );
+            }
+        }
+    }
+
+    UnattachedReverseIndex {
+        by_pid,
+        by_group,
+        perf_e_pids,
+        perf_e_groups,
+    }
+}
+
+/// Collects the localized Trailblazer speaker names dynamically from `AvatarConfig` (`8001..=8008`)
+/// plus `{NICKNAME}` so Trailblazer is never chosen as the NPC title of a world NPC dialogue.
+fn collect_trailblazer_speaker_names(ctx: &LangContext<'_>) -> HashSet<String> {
+    let mut names = HashSet::new();
+    names.insert("{NICKNAME}".to_owned());
+    for row in ctx.repo().rows_with_ld("AvatarConfig") {
+        if let Some(aid) = row.field("AvatarID").and_then(Value::as_u64)
+            && (8_001..=8_008).contains(&aid)
+            && let Some(n) = ctx.resolve_field_untracked(row, "AvatarName")
+        {
+            let trimmed = n.trim();
+            if !trimmed.is_empty() {
+                names.insert(trimmed.to_owned());
+            }
+        }
+    }
+    names
+}
+
+/// Resolves an official NPC title from dialogue speakers (preferring a single unambiguous
+/// non-Trailblazer speaker, then a unique `NPCData.DefaultNPCName` from `SharedRuntimeGroup`,
+/// then a clearly dominant >=70% primary NPC speaker for world NPC dialogues). Never invents
+/// a fallback title.
+#[allow(clippy::too_many_arguments)]
+fn resolve_official_npc_title(
+    ctx: &LangContext<'_>,
+    speaker_counts: &BTreeMap<String, usize>,
+    trailblazer_names: &HashSet<String>,
+    npc_ids: &BTreeSet<u64>,
+    npc_data_by_id: &HashMap<u64, &Value>,
+    allow_dominant_speaker: bool,
+    doc_hashes: &mut BTreeSet<u64>,
+    source_files: &mut BTreeSet<String>,
+) -> String {
+    let non_tb: Vec<(&str, usize)> = speaker_counts
+        .iter()
+        .filter(|(spk, _)| !spk.is_empty() && !trailblazer_names.contains(spk.as_str()))
+        .map(|(spk, &cnt)| (spk.as_str(), cnt))
+        .collect();
+
+    if non_tb.len() == 1 {
+        return non_tb[0].0.to_owned();
+    }
+
+    if !npc_ids.is_empty() {
+        let mut npc_names: BTreeSet<String> = BTreeSet::new();
+        for &nid in npc_ids {
+            if let Some(&nrow) = npc_data_by_id.get(&nid)
+                && let Some(n) = ctx.resolve_field(nrow, "DefaultNPCName", doc_hashes)
+            {
+                let trimmed = n.trim();
+                if !trimmed.is_empty() {
+                    for p in ctx.repo().baked_paths_with_ld("NPCData") {
+                        source_files.insert(p.to_owned());
+                    }
+                    npc_names.insert(trimmed.to_owned());
+                }
+            }
+        }
+        if npc_names.len() == 1
+            && let Some(only) = npc_names.into_iter().next()
+        {
+            return only;
+        }
+    }
+
+    if allow_dominant_speaker && non_tb.len() > 1 {
+        let total: usize = non_tb.iter().map(|(_, c)| *c).sum();
+        let mut ranked = non_tb;
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let (top_name, top_cnt) = ranked[0];
+        let second_cnt = ranked[1].1;
+        if total > 0
+            && top_cnt.saturating_mul(10) >= total.saturating_mul(7)
+            && top_cnt >= second_cnt.saturating_mul(2)
+        {
+            return top_name.to_owned();
+        }
+    }
+
+    String::new()
+}
+
+/// Resolves an official in-game `PlaneName` for `plane_id`:
+/// 1. `MazePlane.PlaneName` from `TextMap`,
+/// 2. Official `TextMap` key `PlaneName_{plane_id}` (for Raid/event planes like `43103` where
+///    `MazePlane.PlaneName` holds a stale hash while `PlaneName_43103` exists in `TextMap`),
+/// 3. `MazeFloor.FloorName` for `floor_id` / `StartFloorID` if still empty.
+///
+/// Never invents a name: returns `""` when no official `TextMap` entry exists.
+fn resolve_plane_name(
+    ctx: &LangContext<'_>,
+    plane_id: u64,
+    plane_row: Option<&Value>,
+    floor_id: Option<u64>,
+    floors_by_id: &HashMap<u64, &Value>,
+    doc_hashes: &mut BTreeSet<u64>,
+    source_files: &mut BTreeSet<String>,
+) -> String {
+    if let Some(prow) = plane_row {
+        let direct = ctx.resolve_title_field(prow, "PlaneName", doc_hashes);
+        if !direct.is_empty() {
+            return direct;
+        }
+    }
+
+    let key_hash = text_hash64(&format!("PlaneName_{plane_id}"));
+    if let Some(by_key) = ctx
+        .resolve_hash(key_hash, doc_hashes)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        return by_key;
+    }
+
+    let target_floor = floor_id.or_else(|| {
+        plane_row
+            .and_then(|r| r.field("StartFloorID"))
+            .and_then(Value::as_u64)
+            .filter(|&f| f > 0)
+    });
+    if let Some(fid) = target_floor
+        && let Some(&frow) = floors_by_id.get(&fid)
+    {
+        let fname = ctx.resolve_title_field(frow, "FloorName", doc_hashes);
+        if !fname.is_empty() {
+            for p in ctx.repo().baked_paths_with_ld("MazeFloor") {
+                source_files.insert(p.to_owned());
+            }
+            return fname;
+        }
+    }
+
+    String::new()
+}
+
+/// Splits standalone story graphs cleanly by folder / performance group, routing world NPC
+/// `PerformanceE` dialogues to `conversations/npcs/{group_id}.txt` and keeping remaining
+/// standalone story scenes under `stories/unattached/{group_id}.txt` with official world/plane
+/// and speaker metadata.
 #[allow(clippy::too_many_lines)]
 fn build_unattached_scene_group_docs(
     ctx: &LangContext<'_>,
     talk_map: &HashMap<u32, (u64, u64)>,
+    worlds_by_id: &BTreeMap<u64, &Value>,
     standalone_graphs: &[ExtractedStoryGraph],
     unjoined_perf_summaries: &[PerfSummaryEntry],
     emitted_sids: &mut HashSet<u32>,
 ) -> (Vec<Document>, HashSet<usize>) {
     let repo = ctx.repo();
+    let reverse_idx = build_unattached_reverse_index(repo);
+    let trailblazer_names = collect_trailblazer_speaker_names(ctx);
+
+    let mut planes_by_id: HashMap<u64, &Value> = HashMap::new();
+    for row in repo.rows_with_ld("MazePlane") {
+        if let Some(pid) = row.field("PlaneID").and_then(Value::as_u64) {
+            planes_by_id.insert(pid, row);
+        }
+    }
+    let mut floors_by_id: HashMap<u64, &Value> = HashMap::new();
+    for row in repo.rows_with_ld("MazeFloor") {
+        if let Some(fid) = row.field("FloorID").and_then(Value::as_u64) {
+            floors_by_id.insert(fid, row);
+        }
+    }
+    let mut npc_data_by_id: HashMap<u64, &Value> = HashMap::new();
+    for row in repo.rows_with_ld("NPCData") {
+        if let Some(nid) = row.field("ID").and_then(Value::as_u64) {
+            npc_data_by_id.insert(nid, row);
+        }
+    }
 
     // Group standalone graphs by deterministic group_id
     let mut graphs_by_group: BTreeMap<String, Vec<&ExtractedStoryGraph>> = BTreeMap::new();
@@ -2660,6 +3261,7 @@ fn build_unattached_scene_group_docs(
         let mut doc_hashes: BTreeSet<u64> = BTreeSet::new();
         let mut source_files: BTreeSet<String> = BTreeSet::new();
         let mut speakers: BTreeSet<String> = BTreeSet::new();
+        let mut speaker_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut cast_names: BTreeSet<String> = BTreeSet::new();
         let mut perf_ids: BTreeSet<u64> = BTreeSet::new();
         let mut talk_cnt = 0usize;
@@ -2668,6 +3270,8 @@ fn build_unattached_scene_group_docs(
         let mut group_blocks: Vec<String> = Vec::new();
         let mut seen_scene_sigs: HashSet<Vec<String>> = HashSet::new();
         let mut group_emitted_sids: HashSet<u32> = HashSet::new();
+        let mut group_emitted_non_sid_lines: HashSet<String> = HashSet::new();
+        let mut group_emitted_option_lines: HashSet<String> = HashSet::new();
         let mut local_consumed_perf: Vec<usize> = Vec::new();
 
         for g in graphs {
@@ -2675,7 +3279,7 @@ fn build_unattached_scene_group_docs(
                 perf_ids.insert(pid);
             }
 
-            let mut scene_lines = Vec::new();
+            let mut scene_items: Vec<SceneItem> = Vec::new();
             let mut local_seen_sids: HashSet<u32> = HashSet::new();
             let mut local_seen_hashes: HashSet<u64> = HashSet::new();
 
@@ -2693,8 +3297,10 @@ fn build_unattached_scene_group_docs(
                                     &mut speakers,
                                 )
                             {
-                                scene_lines.push(line);
-                                group_emitted_sids.insert(sid);
+                                if let Some((spk, _)) = line.split_once(": ") {
+                                    *speaker_counts.entry(spk.to_owned()).or_insert(0) += 1;
+                                }
+                                scene_items.push(SceneItem::speech(Some(sid), line));
                                 used_talk_table = true;
                                 talk_cnt += 1;
                             }
@@ -2703,6 +3309,7 @@ fn build_unattached_scene_group_docs(
                     StoryGraphEvent::OptionGroup(opts) => {
                         for opt in opts {
                             let mut otxt = String::new();
+                            let mut opt_sid = None;
                             if let Some(osid) = opt.sentence_id
                                 && let Some(&(_, tx_h64)) = talk_map.get(&osid)
                                 && let Some(s) = ctx.resolve_hash(tx_h64, &mut doc_hashes)
@@ -2710,7 +3317,7 @@ fn build_unattached_scene_group_docs(
                                 let trimmed = s.trim();
                                 if !trimmed.is_empty() {
                                     trimmed.clone_into(&mut otxt);
-                                    group_emitted_sids.insert(osid);
+                                    opt_sid = Some(osid);
                                     used_talk_table = true;
                                 }
                             }
@@ -2721,7 +3328,7 @@ fn build_unattached_scene_group_docs(
                                 s.trim().clone_into(&mut otxt);
                             }
                             if !otxt.is_empty() {
-                                scene_lines.push(format!("- {otxt}"));
+                                scene_items.push(SceneItem::option(opt_sid, format!("- {otxt}")));
                                 choice_cnt += 1;
                             }
                         }
@@ -2730,6 +3337,7 @@ fn build_unattached_scene_group_docs(
                         if let Some(playables) = repo.playables()
                             && let Some(tl) = playables.get(playable_path)
                         {
+                            let start_len = scene_items.len();
                             let _ = emit_playable_timeline_events(
                                 ctx,
                                 talk_map,
@@ -2737,11 +3345,15 @@ fn build_unattached_scene_group_docs(
                                 &mut doc_hashes,
                                 &mut speakers,
                                 &mut local_seen_sids,
-                                &mut group_emitted_sids,
-                                &mut scene_lines,
+                                &mut scene_items,
                                 &mut talk_cnt,
                                 &mut used_talk_table,
                             );
+                            for item in &scene_items[start_len..] {
+                                if let Some((spk, _)) = item.line.split_once(": ") {
+                                    *speaker_counts.entry(spk.to_owned()).or_insert(0) += 1;
+                                }
+                            }
                         }
                     }
                     StoryGraphEvent::TextHash(h64) => {
@@ -2750,12 +3362,19 @@ fn build_unattached_scene_group_docs(
                         {
                             let trimmed = s.trim();
                             if !trimmed.is_empty() {
-                                scene_lines.push(trimmed.to_owned());
+                                scene_items.push(SceneItem::speech(None, trimmed.to_owned()));
                             }
                         }
                     }
                 }
             }
+
+            let scene_lines = filter_high_overlap_scene(
+                &scene_items,
+                &mut group_emitted_sids,
+                &mut group_emitted_non_sid_lines,
+                &mut group_emitted_option_lines,
+            );
 
             // Attach matching per-PerformanceID summaries directly before this scene
             let mut summary_lines = Vec::new();
@@ -2834,9 +3453,125 @@ fn build_unattached_scene_group_docs(
             source_files.insert(p.to_owned());
         }
 
+        // Resolve location metadata from reverse index (NPCDialogue / SharedRuntimeGroup / PerformanceC/D/E)
+        let numeric_gid = group_id.parse::<u64>().ok();
+        let mut resolved_loc: Option<UnattachedLocationInfo> = None;
+        if let Some(ngid) = numeric_gid
+            && let Some(loc) = reverse_idx.by_group.get(&ngid)
+        {
+            resolved_loc = Some(loc.clone());
+        }
+        for &pid in &perf_ids {
+            if let Some(loc) = reverse_idx.by_pid.get(&pid) {
+                match &mut resolved_loc {
+                    Some(cur) => {
+                        if loc.from_npc_dialogue_or_srg && !cur.from_npc_dialogue_or_srg {
+                            *cur = loc.clone();
+                        } else {
+                            cur.npc_ids.extend(loc.npc_ids.iter().copied());
+                        }
+                    }
+                    None => resolved_loc = Some(loc.clone()),
+                }
+            }
+        }
+
+        let is_perf_e = numeric_gid.is_some_and(|ng| reverse_idx.perf_e_groups.contains(&ng))
+            || perf_ids
+                .iter()
+                .any(|pid| reverse_idx.perf_e_pids.contains(pid));
+
+        let mut world_id: Option<u64> = None;
+        let mut world_name = String::new();
+        let mut plane_id: Option<u64> = None;
+        let mut plane_name = String::new();
+        let mut floor_id: Option<u64> = None;
+        let mut npc_ids: BTreeSet<u64> = BTreeSet::new();
+        let mut from_npc_dialogue_or_srg = false;
+
+        if let Some(loc) = resolved_loc {
+            plane_id = Some(loc.plane_id);
+            floor_id = loc.floor_id;
+            from_npc_dialogue_or_srg = loc.from_npc_dialogue_or_srg;
+            npc_ids = loc.npc_ids;
+
+            if let Some(&prow) = planes_by_id.get(&loc.plane_id) {
+                for p in repo.baked_paths_with_ld("MazePlane") {
+                    source_files.insert(p.to_owned());
+                }
+                plane_name = resolve_plane_name(
+                    ctx,
+                    loc.plane_id,
+                    Some(prow),
+                    loc.floor_id,
+                    &floors_by_id,
+                    &mut doc_hashes,
+                    &mut source_files,
+                );
+                if let Some(wid) = prow
+                    .field("WorldID")
+                    .and_then(Value::as_u64)
+                    .filter(|&w| w > 0)
+                {
+                    world_id = Some(wid);
+                    if let Some(&wrow) = worlds_by_id.get(&wid) {
+                        if let Some(p) = repo.baked_path("WorldDataConfig") {
+                            source_files.insert(p.to_owned());
+                        }
+                        world_name = ctx.resolve_title_field(wrow, "WorldName", &mut doc_hashes);
+                    }
+                }
+            } else {
+                plane_name = resolve_plane_name(
+                    ctx,
+                    loc.plane_id,
+                    None,
+                    loc.floor_id,
+                    &floors_by_id,
+                    &mut doc_hashes,
+                    &mut source_files,
+                );
+            }
+        }
+
+        let route_to_conversations_npcs = numeric_gid.is_some()
+            && plane_id.is_some()
+            && !world_name.is_empty()
+            && (from_npc_dialogue_or_srg || (is_perf_e && group_id.starts_with("50")));
+
+        let title = resolve_official_npc_title(
+            ctx,
+            &speaker_counts,
+            &trailblazer_names,
+            &npc_ids,
+            &npc_data_by_id,
+            route_to_conversations_npcs,
+            &mut doc_hashes,
+            &mut source_files,
+        );
+
         let mut details = serde_json::Map::new();
-        details.insert("mission_type".to_owned(), json!("unattached"));
+        if !route_to_conversations_npcs {
+            details.insert("mission_type".to_owned(), json!("unattached"));
+        }
         details.insert("group_id".to_owned(), json!(group_id));
+        if let Some(wid) = world_id {
+            details.insert("world_id".to_owned(), json!(wid));
+            details.insert("world_name".to_owned(), json!(world_name));
+        }
+        if let Some(pid) = plane_id {
+            details.insert("plane_id".to_owned(), json!(pid));
+            details.insert("plane_name".to_owned(), json!(plane_name));
+        }
+        if let Some(fid) = floor_id {
+            details.insert("floor_id".to_owned(), json!(fid));
+        }
+        if !npc_ids.is_empty() {
+            details.insert(
+                "npc_ids".to_owned(),
+                json!(npc_ids.into_iter().collect::<Vec<_>>()),
+            );
+        }
         details.insert(
             "performance_ids".to_owned(),
             json!(perf_ids.into_iter().collect::<Vec<_>>()),
@@ -2862,19 +3597,39 @@ fn build_unattached_scene_group_docs(
         details.insert("talk_sentence_count".to_owned(), json!(talk_cnt));
         details.insert("choice_count".to_owned(), json!(choice_cnt));
 
-        docs.push(
-            Document::new(
-                format!("stories/unattached/{group_id}"),
-                Category::Stories,
-                "unattached",
-                "",
-                body,
-            )
-            .with_source_files(source_files)
-            .with_referenced_hash64(doc_hashes)
-            .with_primary_ids(json!({ "group_id": group_id }))
-            .with_details(serde_json::Value::Object(details)),
-        );
+        if route_to_conversations_npcs {
+            docs.push(
+                Document::new(
+                    format!("conversations/npcs/{group_id}"),
+                    Category::Conversations,
+                    "npcs",
+                    title,
+                    body,
+                )
+                .with_source_files(source_files)
+                .with_referenced_hash64(doc_hashes)
+                .with_primary_ids(json!({
+                    "group_id": group_id,
+                    "plane_id": plane_id,
+                    "floor_id": floor_id,
+                }))
+                .with_details(serde_json::Value::Object(details)),
+            );
+        } else {
+            docs.push(
+                Document::new(
+                    format!("stories/unattached/{group_id}"),
+                    Category::Stories,
+                    "unattached",
+                    title,
+                    body,
+                )
+                .with_source_files(source_files)
+                .with_referenced_hash64(doc_hashes)
+                .with_primary_ids(json!({ "group_id": group_id }))
+                .with_details(serde_json::Value::Object(details)),
+            );
+        }
     }
 
     (docs, consumed_perf_idxs)
@@ -3288,7 +4043,9 @@ fn render_collapsed_objectives(
     doc_hashes: &mut BTreeSet<u64>,
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen_targets: HashSet<String> = HashSet::new();
+    let mut seen_descs: HashSet<String> = HashSet::new();
+    let mut seen_lines: HashSet<String> = HashSet::new();
 
     for &sm_id in sub_ids {
         let Some(&sm) = sub_by_id.get(&sm_id) else {
@@ -3307,14 +4064,15 @@ fn render_collapsed_objectives(
         if tgt.is_empty() && dsc.is_empty() {
             continue;
         }
-        let line = if !tgt.is_empty() && !dsc.is_empty() && tgt != dsc {
-            format!("{tgt} — {dsc}")
-        } else if !tgt.is_empty() {
-            tgt
-        } else {
-            dsc
+        let new_tgt = !tgt.is_empty() && seen_targets.insert(tgt.clone());
+        let new_dsc = !dsc.is_empty() && dsc != tgt && seen_descs.insert(dsc.clone());
+        let line = match (new_tgt, new_dsc) {
+            (true, true) => format!("{tgt} — {dsc}"),
+            (true, false) => tgt,
+            (false, true) => dsc,
+            (false, false) => continue,
         };
-        if seen.insert(line.clone()) {
+        if seen_lines.insert(line.clone()) {
             out.push(line);
         }
     }
@@ -4784,5 +5542,131 @@ mod tests {
         assert_eq!(m7.mm_id, 1_033_807);
         assert_eq!(m7.obj_lines, vec!["ObjC", "ObjD"]);
         assert_eq!(m7.merged_mission_ids, BTreeSet::from([1_033_809]));
+    }
+
+    #[test]
+    fn high_overlap_scene_emits_only_novel_lines_and_dedups_options() {
+        let mut emitted_sids = HashSet::new();
+        let mut emitted_non_sid = HashSet::new();
+        let mut emitted_options = HashSet::new();
+
+        let mut act1: Vec<SceneItem> = (1..=10)
+            .map(|i| SceneItem::speech(Some(1000 + i), format!("Speaker: Line {i}")))
+            .collect();
+        act1.push(SceneItem::option(Some(1101), "- Option A".to_owned()));
+        act1.push(SceneItem::option(Some(1102), "- Option B".to_owned()));
+        let out1 = filter_high_overlap_scene(
+            &act1,
+            &mut emitted_sids,
+            &mut emitted_non_sid,
+            &mut emitted_options,
+        );
+        assert_eq!(out1.len(), 12);
+
+        // Act 2 shares 9/10 speech SIDs (90% >= 70%), repeats the same options under different
+        // SIDs, and adds 1 novel greeting line -> emits only the novel greeting line.
+        let mut act2: Vec<SceneItem> = (2..=10)
+            .map(|i| SceneItem::speech(Some(1000 + i), format!("Speaker: Line {i}")))
+            .collect();
+        act2.push(SceneItem::option(Some(2101), "- Option A".to_owned()));
+        act2.push(SceneItem::option(Some(2102), "- Option B".to_owned()));
+        act2.push(SceneItem::speech(
+            Some(2001),
+            "Speaker: Repeat greeting".to_owned(),
+        ));
+        let out2 = filter_high_overlap_scene(
+            &act2,
+            &mut emitted_sids,
+            &mut emitted_non_sid,
+            &mut emitted_options,
+        );
+        assert_eq!(out2, vec!["Speaker: Repeat greeting".to_owned()]);
+        assert!(emitted_sids.contains(&2001));
+        assert!(emitted_sids.contains(&2101));
+
+        // High-overlap scene with 0 novel speech lines and only repeated/orphaned options
+        // (even with fresh option SIDs, like DS103410103) -> suppressed completely.
+        let repeat_orphaned = vec![
+            SceneItem::speech(Some(1002), "Speaker: Line 2".to_owned()),
+            SceneItem::speech(Some(1003), "Speaker: Line 3".to_owned()),
+            SceneItem::option(Some(2201), "- Option A".to_owned()),
+            SceneItem::option(Some(2202), "- Option B".to_owned()),
+            SceneItem::option(Some(2203), "- Orphaned novel option".to_owned()),
+        ];
+        let orphaned_out = filter_high_overlap_scene(
+            &repeat_orphaned,
+            &mut emitted_sids,
+            &mut emitted_non_sid,
+            &mut emitted_options,
+        );
+        assert_eq!(orphaned_out, Vec::<String>::new());
+
+        // Option-only duplicate scene (no speech lines, all option texts already emitted) -> empty.
+        let options_only = vec![
+            SceneItem::option(Some(2301), "- Option A".to_owned()),
+            SceneItem::option(Some(2302), "- Option B".to_owned()),
+        ];
+        let options_only_out = filter_high_overlap_scene(
+            &options_only,
+            &mut emitted_sids,
+            &mut emitted_non_sid,
+            &mut emitted_options,
+        );
+        assert_eq!(options_only_out, Vec::<String>::new());
+
+        // Act 3 with < 70% speech overlap (1/5 = 20%) is emitted in full, while consecutive
+        // duplicate option pairs (like DS103410133) collapse cleanly without dropping later
+        // choice blocks separated by dialogue.
+        let act3 = vec![
+            SceneItem::speech(Some(1001), "Speaker: Line 1".to_owned()),
+            SceneItem::speech(Some(3001), "Speaker: Fresh 1".to_owned()),
+            SceneItem::option(Some(3101), "- Got it.".to_owned()),
+            SceneItem::option(Some(3102), "- What if not?".to_owned()),
+            SceneItem::option(Some(3101), "- Got it.".to_owned()),
+            SceneItem::option(Some(3102), "- What if not?".to_owned()),
+            SceneItem::speech(Some(3002), "Speaker: Fresh 2".to_owned()),
+            SceneItem::option(Some(3103), "- Got it.".to_owned()),
+            SceneItem::speech(Some(3003), "Speaker: Fresh 3".to_owned()),
+            SceneItem::speech(Some(3004), "Speaker: Fresh 4".to_owned()),
+        ];
+        let out3 = filter_high_overlap_scene(
+            &act3,
+            &mut emitted_sids,
+            &mut emitted_non_sid,
+            &mut emitted_options,
+        );
+        assert_eq!(
+            out3,
+            vec![
+                "Speaker: Line 1",
+                "Speaker: Fresh 1",
+                "- Got it.",
+                "- What if not?",
+                "Speaker: Fresh 2",
+                "- Got it.",
+                "Speaker: Fresh 3",
+                "Speaker: Fresh 4",
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_plane_floor_group_from_npc_dialogue_and_srg_paths() {
+        assert_eq!(
+            parse_plane_floor_group_from_path(
+                "BakedConfig/Config/Level/NPCDialogue/P10304/F10304001_G124/DialogueMain_F10304001_G124_N400001_Peace.bytes"
+            ),
+            Some((10_304, Some(10_304_001), Some(124)))
+        );
+        assert_eq!(
+            parse_plane_floor_group_from_path(
+                "BakedConfig/Config/LevelOutput/SharedRuntimeGroup/Groups_P10304_F10304001/LevelGroup_P10304_F10304001_G129.bytes"
+            ),
+            Some((10_304, Some(10_304_001), Some(129)))
+        );
+        assert_eq!(
+            parse_plane_floor_group_from_path("BakedConfig/Config/Level/Mission/1000101/Act.bytes"),
+            None
+        );
     }
 }

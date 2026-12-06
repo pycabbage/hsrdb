@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use hsr_designdata::Value;
-use hsr_text::ParamSpec;
+use hsr_text::{ParamFormat, ParamSpec, ParamValue, fixpoint_to_f64, format_param_value};
 use serde_json::json;
 
 use crate::context::{LangContext, extract_fixpoints_from_value, value_to_text_hash64};
@@ -24,12 +24,25 @@ struct NpcDialogueLink {
     option_json: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct OptionEntry {
+    display_id: i64,
+    desc_values: [Option<i64>; 4],
+    single_dynamic_display_id: Option<i64>,
+}
+
 struct RogueLookups<'a> {
     talk_sentences: HashMap<i64, &'a Value>,
     talk_sentence_baked: Option<&'a str>,
     talk_names: HashMap<i64, &'a Value>,
+    talk_name_baked: Option<&'a str>,
     option_displays: HashMap<i64, &'a Value>,
     option_display_baked: Option<&'a str>,
+    dialogue_options_by_id: HashMap<i64, (i64, Vec<i64>)>,
+    unique_option_params_by_display: HashMap<i64, Vec<i64>>,
+    dialogue_option_baked: Option<&'a str>,
+    dynamic_displays: HashMap<i64, &'a Value>,
+    dynamic_display_baked: Option<&'a str>,
     maze_buffs: BTreeMap<i64, Vec<&'a Value>>,
     maze_buff_baked: Option<&'a str>,
     magic_maze_buffs: BTreeMap<i64, Vec<&'a Value>>,
@@ -51,12 +64,15 @@ struct NpcDialogueIndex {
     npc_id: BTreeMap<i64, Vec<NpcDialogueLink>>,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct DialogueWalkState {
     lines: Vec<String>,
     speakers: BTreeSet<String>,
     choice_count: usize,
     used_talk_sentence: bool,
     used_option_display: bool,
+    used_dialogue_option: bool,
+    used_dynamic_display: bool,
 }
 
 impl DialogueWalkState {
@@ -67,6 +83,8 @@ impl DialogueWalkState {
             choice_count: 0,
             used_talk_sentence: false,
             used_option_display: false,
+            used_dialogue_option: false,
+            used_dynamic_display: false,
         }
     }
 }
@@ -184,6 +202,42 @@ fn build_lookups<'a>(ctx: &'a LangContext<'a>) -> RogueLookups<'a> {
         }
     }
 
+    let mut dialogue_options_by_id: HashMap<i64, (i64, Vec<i64>)> = HashMap::new();
+    let mut params_by_display: HashMap<i64, Option<Vec<i64>>> = HashMap::new();
+    for row in repo.rows("RogueDialogueOption") {
+        if let Some(opt_id) = first_i64(row, &["OptionID", "ID"]) {
+            let disp_id = first_i64(row, &["OptionDisplayID", "DisplayID"]).unwrap_or(0);
+            let params = row
+                .field("ParamList")
+                .map(extract_fixpoints_from_value)
+                .unwrap_or_default();
+            if disp_id > 0 && !params.is_empty() {
+                params_by_display
+                    .entry(disp_id)
+                    .and_modify(|existing| {
+                        if let Some(prev) = existing
+                            && prev != &params
+                        {
+                            *existing = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(params.clone()));
+            }
+            dialogue_options_by_id.insert(opt_id, (disp_id, params));
+        }
+    }
+    let unique_option_params_by_display: HashMap<i64, Vec<i64>> = params_by_display
+        .into_iter()
+        .filter_map(|(did, opt)| Some((did, opt?)))
+        .collect();
+
+    let mut dynamic_displays = HashMap::new();
+    for row in repo.rows("RogueDialogueDynamicDisplay") {
+        if let Some(id) = first_i64(row, &["DisplayID", "ID"]) {
+            dynamic_displays.insert(id, row);
+        }
+    }
+
     let mut maze_buffs: BTreeMap<i64, Vec<&Value>> = BTreeMap::new();
     for row in repo.rows("RogueMazeBuff") {
         if let Some(id) = first_i64(row, &["ID", "BuffID", "MazeBuffID"]) {
@@ -242,8 +296,14 @@ fn build_lookups<'a>(ctx: &'a LangContext<'a>) -> RogueLookups<'a> {
         talk_sentences,
         talk_sentence_baked: repo.baked_path("TalkSentenceConfig"),
         talk_names,
+        talk_name_baked: repo.baked_path("RogueTalkNameConfig"),
         option_displays,
         option_display_baked: repo.baked_path("RogueDialogueOptionDisplay"),
+        dialogue_options_by_id,
+        unique_option_params_by_display,
+        dialogue_option_baked: repo.baked_path("RogueDialogueOption"),
+        dynamic_displays,
+        dynamic_display_baked: repo.baked_path("RogueDialogueDynamicDisplay"),
         maze_buffs,
         maze_buff_baked: repo.baked_path("RogueMazeBuff"),
         magic_maze_buffs,
@@ -573,6 +633,16 @@ fn extract_occurrences(
             }
             if state.used_option_display
                 && let Some(p) = lookups.option_display_baked
+            {
+                source_files.insert(p.to_owned());
+            }
+            if state.used_dialogue_option
+                && let Some(p) = lookups.dialogue_option_baked
+            {
+                source_files.insert(p.to_owned());
+            }
+            if state.used_dynamic_display
+                && let Some(p) = lookups.dynamic_display_baked
             {
                 source_files.insert(p.to_owned());
             }
@@ -1792,53 +1862,120 @@ fn extract_stories(
     used_option_displays: &mut HashSet<i64>,
     handled_tables: &mut HashSet<String>,
 ) -> Vec<Document> {
-    let story_specs: &[(&str, &str, &[&str], &[&str])] = &[
-        (
-            "RogueAeonStoryConfig",
-            "aeon",
-            &["AeonStoryID", "ID"],
-            &["AeonStory_Name", "Title", "Name"],
-        ),
-        (
-            "RogueDLCMainStory",
-            "dlc_main",
-            &["MainStoryID", "ID"],
-            &["MainStoryName", "Title", "Name"],
-        ),
-        (
-            "RogueDLCSubStory",
-            "dlc_sub",
-            &["RogueDLCSubStoryID", "ID"],
-            &["SubStoryName", "Title", "Name"],
-        ),
-        (
-            "RogueNousMainStory",
-            "nous_main",
-            &["StoryID", "ID"],
-            &["MainStoryName", "Title", "Name"],
-        ),
-        (
-            "RogueNousSubStory",
-            "nous_sub",
-            &["StoryID", "ID"],
-            &["SubStoryName", "StoryName", "Title", "Name"],
-        ),
-        (
-            "RogueMagicStory",
-            "magic",
-            &["StoryID", "ID"],
-            &["StoryName", "Title", "Name"],
-        ),
+    struct StorySpec {
+        stem: &'static str,
+        prefix: &'static str,
+        mode_slug: &'static str,
+        sub_mode_id: i64,
+        id_fields: &'static [&'static str],
+        title_fields: &'static [&'static str],
+    }
+
+    let repo = ctx.repo();
+
+    // Index RogueAeon (AeonID -> DisplayID) and RogueAeonDisplay (DisplayID -> row)
+    let mut aeon_to_display: HashMap<i64, i64> = HashMap::new();
+    for row in repo.rows("RogueAeon") {
+        if let Some(aid) = first_i64(row, &["AeonID", "ID"])
+            && let Some(did) = first_i64(row, &["DisplayID"])
+        {
+            aeon_to_display.insert(aid, did);
+        }
+    }
+    let mut aeon_display_by_id: HashMap<i64, &Value> = HashMap::new();
+    for row in repo.rows("RogueAeonDisplay") {
+        if let Some(did) = first_i64(row, &["DisplayID", "ID"]) {
+            aeon_display_by_id.insert(did, row);
+        }
+    }
+
+    // Index RogueDLCSubStoryGroup: SubStoryID -> (group_row, 1-based order_in_group)
+    let mut dlc_sub_group_by_story: HashMap<i64, (&Value, usize)> = HashMap::new();
+    for grow in repo.rows("RogueDLCSubStoryGroup") {
+        if let Some(list) = grow.field("SubStoryList").and_then(Value::as_list) {
+            for (idx, item) in list.iter().enumerate() {
+                if let Some(sub_id) = item.as_i64() {
+                    dlc_sub_group_by_story.insert(sub_id, (grow, idx + 1));
+                }
+            }
+        }
+    }
+
+    // Index RogueNousStoryDisplay: DisplayID -> row (unlock condition fragments for RogueNousSubStory)
+    let mut nous_story_displays: HashMap<i64, &Value> = HashMap::new();
+    for row in repo.rows("RogueNousStoryDisplay") {
+        if let Some(did) = first_i64(row, &["DisplayID", "ID"]) {
+            nous_story_displays.insert(did, row);
+        }
+    }
+    let nous_story_display_baked = repo.baked_path("RogueNousStoryDisplay");
+
+    let story_specs: &[StorySpec] = &[
+        StorySpec {
+            stem: "RogueAeonStoryConfig",
+            prefix: "aeon",
+            mode_slug: "simulated_universe",
+            sub_mode_id: 101,
+            id_fields: &["AeonStoryID", "ID"],
+            title_fields: &["AeonStory_Name", "Title", "Name"],
+        },
+        StorySpec {
+            stem: "RogueDLCMainStory",
+            prefix: "dlc_main",
+            mode_slug: "swarm_disaster",
+            sub_mode_id: 201,
+            id_fields: &["MainStoryID", "ID"],
+            title_fields: &["MainStoryName", "Title", "Name"],
+        },
+        StorySpec {
+            stem: "RogueDLCSubStory",
+            prefix: "dlc_sub",
+            mode_slug: "swarm_disaster",
+            sub_mode_id: 201,
+            id_fields: &["RogueDLCSubStoryID", "ID"],
+            title_fields: &["SubStoryName", "Title", "Name"],
+        },
+        StorySpec {
+            stem: "RogueNousMainStory",
+            prefix: "nous_main",
+            mode_slug: "gold_and_gears",
+            sub_mode_id: 202,
+            id_fields: &["StoryID", "ID"],
+            title_fields: &["MainStoryName", "Title", "Name"],
+        },
+        StorySpec {
+            stem: "RogueNousSubStory",
+            prefix: "nous_sub",
+            mode_slug: "gold_and_gears",
+            sub_mode_id: 202,
+            id_fields: &["StoryID", "ID"],
+            title_fields: &["SubStoryName", "StoryName", "Title", "Name"],
+        },
+        StorySpec {
+            stem: "RogueMagicStory",
+            prefix: "magic",
+            mode_slug: "unknowable_domain",
+            sub_mode_id: 501,
+            id_fields: &["StoryID", "ID"],
+            title_fields: &["StoryName", "Title", "Name"],
+        },
     ];
 
     let mut docs = Vec::new();
-    for &(stem, prefix, id_fields, title_fields) in story_specs {
-        if ctx.repo().table(stem).is_some() {
+    for spec in story_specs {
+        let StorySpec {
+            stem,
+            prefix,
+            mode_slug,
+            sub_mode_id,
+            id_fields,
+            title_fields,
+        } = *spec;
+        if repo.table(stem).is_some() {
             handled_tables.insert(stem.to_owned());
         }
-        let table_baked = ctx.repo().baked_path(stem);
-        let mut rows: Vec<(i64, &Value)> = ctx
-            .repo()
+        let table_baked = repo.baked_path(stem);
+        let mut rows: Vec<(i64, &Value)> = repo
             .rows(stem)
             .iter()
             .filter_map(|r| Some((first_i64(r, id_fields)?, r)))
@@ -1856,27 +1993,63 @@ fn extract_stories(
                 source_files.insert(p.to_owned());
             }
 
-            let title =
+            let mode_name = resolve_mode_title(
+                ctx,
+                lookups,
+                sub_mode_id,
+                &mut doc_hashes,
+                &mut source_files,
+            );
+            let mut title =
                 resolve_first_text(ctx, row, title_fields, &mut doc_hashes).unwrap_or_default();
+            let mut story_sub_name: Option<String> = None;
+            if title.is_empty()
+                && let Some(talk_name_id) = first_i64(row, &["TalkNameID"])
+                && let Some(&tn_row) = lookups.talk_names.get(&talk_name_id)
+            {
+                if let Some(p) = lookups.talk_name_baked {
+                    source_files.insert(p.to_owned());
+                }
+                if let Some(name) =
+                    resolve_first_text(ctx, tn_row, &["Name", "Title"], &mut doc_hashes)
+                {
+                    title = name;
+                }
+                story_sub_name = resolve_first_text(ctx, tn_row, &["SubName"], &mut doc_hashes)
+                    .filter(|s| !s.is_empty());
+            }
 
             let mut prose: Vec<String> = Vec::new();
             for (field, text) in ctx.extract_all_value_texts(row, &mut doc_hashes) {
-                if !is_title_field(&field) && text != title && !prose.contains(&text) {
-                    prose.push(text);
+                let rendered = if stem == "RogueNousSubStory" && field == "TriggerCondition" {
+                    expand_nous_trigger_condition(
+                        ctx,
+                        row,
+                        &text,
+                        &nous_story_displays,
+                        nous_story_display_baked,
+                        &mut doc_hashes,
+                        &mut source_files,
+                    )
+                } else {
+                    text
+                };
+                if !is_title_field(&field) && rendered != title && !prose.contains(&rendered) {
+                    prose.push(rendered);
                 }
             }
 
             let mut state = DialogueWalkState::new();
             if let Some(lg_path) = first_str(row, &["LevelGraphPath", "DialoguePath", "ActPath"])
                 .filter(|s| !s.is_empty())
-                && let Some(act_baked) = ctx.repo().resolve_json_to_baked_path(lg_path)
+                && let Some(act_baked) = repo.resolve_json_to_baked_path(lg_path)
             {
                 used_b1_paths.insert(act_baked.clone());
                 source_files.insert(act_baked.clone());
 
                 let opt_map = if let Some(opt_rel) =
                     first_str(row, &["OptionPath", "DialogueOptionPath"]).filter(|s| !s.is_empty())
-                    && let Some(opt_baked) = ctx.repo().resolve_json_to_baked_path(opt_rel)
+                    && let Some(opt_baked) = repo.resolve_json_to_baked_path(opt_rel)
                 {
                     used_b1_paths.insert(opt_baked.clone());
                     source_files.insert(opt_baked.clone());
@@ -1885,7 +2058,7 @@ fn extract_stories(
                     BTreeMap::new()
                 };
 
-                if let Ok(Some(val)) = ctx.repo().decode_config_shared(&act_baked) {
+                if let Ok(Some(val)) = repo.decode_config_shared(&act_baked) {
                     walk_dialogue_graph(
                         ctx,
                         &val,
@@ -1907,6 +2080,16 @@ fn extract_stories(
             {
                 source_files.insert(p.to_owned());
             }
+            if state.used_dialogue_option
+                && let Some(p) = lookups.dialogue_option_baked
+            {
+                source_files.insert(p.to_owned());
+            }
+            if state.used_dynamic_display
+                && let Some(p) = lookups.dynamic_display_baked
+            {
+                source_files.insert(p.to_owned());
+            }
 
             let mut body_parts = Vec::new();
             body_parts.extend(prose);
@@ -1923,6 +2106,81 @@ fn extract_stories(
                 continue;
             }
 
+            let mut details = serde_json::Map::new();
+            details.insert("source_table".to_owned(), json!(stem));
+            details.insert("mode".to_owned(), json!(mode_slug));
+            details.insert("mode_name".to_owned(), json!(mode_name));
+            details.insert("sub_mode_id".to_owned(), json!(sub_mode_id));
+            details.insert("story_id".to_owned(), json!(sid));
+
+            // Official Aeon metadata (`RogueAeonStoryConfig` -> `RogueAeon` -> `RogueAeonDisplay`)
+            if let Some(aeon_id) = first_i64(row, &["RogueAeonID"]) {
+                details.insert("aeon_id".to_owned(), json!(aeon_id));
+                let disp_id = aeon_to_display.get(&aeon_id).copied().unwrap_or(aeon_id);
+                if let Some(&drow) = aeon_display_by_id.get(&disp_id) {
+                    if let Some(p) = repo.baked_path("RogueAeonDisplay") {
+                        source_files.insert(p.to_owned());
+                    }
+                    if let Some(aname) = ctx
+                        .resolve_field(drow, "RogueAeonName", &mut doc_hashes)
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                    {
+                        details.insert("aeon_name".to_owned(), json!(aname));
+                    }
+                    if let Some(pname) = ctx
+                        .resolve_field(drow, "RogueAeonPathName", &mut doc_hashes)
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                    {
+                        details.insert("aeon_path_name".to_owned(), json!(pname));
+                    }
+                }
+            }
+
+            // Official Swarm Disaster sub-story group metadata (`RogueDLCSubStoryGroup`)
+            if stem == "RogueDLCSubStory"
+                && let Some(&(grow, order_in_group)) = dlc_sub_group_by_story.get(&sid)
+            {
+                if let Some(p) = repo.baked_path("RogueDLCSubStoryGroup") {
+                    source_files.insert(p.to_owned());
+                }
+                if let Some(gid) = first_i64(grow, &["SubStoryGroupID", "ID"]) {
+                    details.insert("sub_story_group_id".to_owned(), json!(gid));
+                }
+                if let Some(sg) = first_i64(grow, &["ShowGroup"]) {
+                    details.insert("show_group".to_owned(), json!(sg));
+                }
+                if let Some(gname) = ctx
+                    .resolve_field(grow, "SubStoryGroupName", &mut doc_hashes)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                {
+                    details.insert("sub_story_group_name".to_owned(), json!(gname));
+                }
+                details.insert("order_in_group".to_owned(), json!(order_in_group));
+            }
+
+            // Official ordering / grouping fields directly on the row
+            if let Some(layer) = first_i64(row, &["Layer"]) {
+                details.insert("layer".to_owned(), json!(layer));
+            }
+            if let Some(story_group) = first_i64(row, &["StoryGroup"]) {
+                details.insert("story_group".to_owned(), json!(story_group));
+            }
+            if let Some(story_category) = first_i64(row, &["StoryCategory"]) {
+                details.insert("story_category".to_owned(), json!(story_category));
+            }
+            if let Some(sub_name) = story_sub_name {
+                details.insert("story_sub_name".to_owned(), json!(sub_name));
+            }
+
+            details.insert(
+                "speakers".to_owned(),
+                json!(state.speakers.into_iter().collect::<Vec<_>>()),
+            );
+            details.insert("choice_count".to_owned(), json!(state.choice_count));
+
             docs.push(
                 Document::new(
                     format!("simulated_universe/stories/{prefix}_{sid}"),
@@ -1934,17 +2192,55 @@ fn extract_stories(
                 .with_source_files(source_files)
                 .with_referenced_hash64(doc_hashes)
                 .with_primary_ids(json!({ "story_group": prefix, "story_id": sid }))
-                .with_details(json!({
-                    "source_table": stem,
-                    "story_id": sid,
-                    "speakers": state.speakers.into_iter().collect::<Vec<_>>(),
-                    "choice_count": state.choice_count,
-                })),
+                .with_details(serde_json::Value::Object(details)),
             );
         }
     }
 
     docs
+}
+
+fn expand_nous_trigger_condition(
+    ctx: &LangContext<'_>,
+    row: &Value,
+    template: &str,
+    displays: &HashMap<i64, &Value>,
+    display_baked: Option<&str>,
+    doc_hashes: &mut BTreeSet<u64>,
+    source_files: &mut BTreeSet<String>,
+) -> String {
+    let Some(disp_list) = row.field("DisplayID").and_then(Value::as_list) else {
+        return template.to_owned();
+    };
+    let min_nous = first_i64(row, &["MinNousValue"]).unwrap_or(0);
+    let max_nous = first_i64(row, &["MaxNousValue"]).unwrap_or(0);
+    let bounds = [min_nous.to_string(), max_nous.to_string()];
+
+    let mut resolved_parts: Vec<String> = Vec::with_capacity(disp_list.len());
+    for item in disp_list {
+        let Some(did) = item.as_i64() else {
+            continue;
+        };
+        let Some(&drow) = displays.get(&did) else {
+            continue;
+        };
+        if let Some(p) = display_baked {
+            source_files.insert(p.to_owned());
+        }
+        if let Some(raw_part) = ctx
+            .resolve_field(drow, "TriggerCondition", doc_hashes)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            resolved_parts.push(substitute_bare_string_params(&raw_part, &bounds));
+        }
+    }
+
+    if resolved_parts.is_empty() {
+        template.to_owned()
+    } else {
+        substitute_bare_string_params(template, &resolved_parts)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1973,7 +2269,7 @@ fn extract_unattached_dialogues(
         }
     }
 
-    let mut dir_opts: BTreeMap<String, (BTreeMap<i64, i64>, Vec<String>)> = BTreeMap::new();
+    let mut dir_opts: BTreeMap<String, (BTreeMap<i64, OptionEntry>, Vec<String>)> = BTreeMap::new();
     for path in &unattached_paths {
         let base = path.rsplit('/').next().unwrap_or(path);
         if base.starts_with("Opt") || path.contains("/Opt/") {
@@ -2032,6 +2328,16 @@ fn extract_unattached_dialogues(
         }
         if state.used_option_display
             && let Some(p) = lookups.option_display_baked
+        {
+            sources.insert(p.to_owned());
+        }
+        if state.used_dialogue_option
+            && let Some(p) = lookups.dialogue_option_baked
+        {
+            sources.insert(p.to_owned());
+        }
+        if state.used_dynamic_display
+            && let Some(p) = lookups.dynamic_display_baked
         {
             sources.insert(p.to_owned());
         }
@@ -2169,10 +2475,20 @@ fn extract_unreferenced_option_displays(
     let mut lines = Vec::new();
     let mut seen = HashSet::new();
     let mut dummy = HashSet::new();
+    let mut used_dialogue_option = false;
+    let mut used_dynamic_display = false;
     for did in rem {
-        if let Some(rendered) =
-            render_option_display(ctx, did, lookups, &mut doc_hashes, &mut dummy)
-            && seen.insert(rendered.clone())
+        if let Some(rendered) = render_option_display(
+            ctx,
+            None,
+            did,
+            None,
+            lookups,
+            &mut doc_hashes,
+            &mut dummy,
+            &mut used_dialogue_option,
+            &mut used_dynamic_display,
+        ) && seen.insert(rendered.clone())
         {
             lines.push(rendered);
         }
@@ -2183,6 +2499,9 @@ fn extract_unreferenced_option_displays(
 
     let mut source_files = BTreeSet::new();
     if let Some(p) = lookups.option_display_baked {
+        source_files.insert(p.to_owned());
+    }
+    if used_dialogue_option && let Some(p) = lookups.dialogue_option_baked {
         source_files.insert(p.to_owned());
     }
     Some(
@@ -2779,7 +3098,7 @@ fn render_nous_dice_branch(
 // Dialogue graph walker (clean pure output: `<speaker>: <line>` and `> <choice>`)
 // ---------------------------------------------------------------------------
 
-fn load_option_map(ctx: &LangContext<'_>, opt_baked_path: &str) -> BTreeMap<i64, i64> {
+fn load_option_map(ctx: &LangContext<'_>, opt_baked_path: &str) -> BTreeMap<i64, OptionEntry> {
     let mut map = BTreeMap::new();
     let Ok(Some(val)) = ctx.repo().decode_config_shared(opt_baked_path) else {
         return map;
@@ -2788,13 +3107,27 @@ fn load_option_map(ctx: &LangContext<'_>, opt_baked_path: &str) -> BTreeMap<i64,
     map
 }
 
-fn collect_option_display_mappings(val: &Value, out: &mut BTreeMap<i64, i64>) {
+fn collect_option_display_mappings(val: &Value, out: &mut BTreeMap<i64, OptionEntry>) {
     match val {
         Value::Obj(fields) => {
             if let Some(opt_id) = first_i64(val, &["OptionID", "RogueOptionID"])
                 && let Some(disp_id) = first_i64(val, &["DisplayID", "OptionDisplayID"])
             {
-                out.insert(opt_id, disp_id);
+                let desc_values = [
+                    first_i64(val, &["DescValue"]),
+                    first_i64(val, &["DescValue2"]),
+                    first_i64(val, &["DescValue3"]),
+                    first_i64(val, &["DescValue4"]),
+                ];
+                let single_dynamic_display_id = extract_single_dynamic_display_id(val);
+                out.insert(
+                    opt_id,
+                    OptionEntry {
+                        display_id: disp_id,
+                        desc_values,
+                        single_dynamic_display_id,
+                    },
+                );
             }
             for (k, v) in fields {
                 if k != "$type" {
@@ -2816,10 +3149,45 @@ fn collect_option_display_mappings(val: &Value, out: &mut BTreeMap<i64, i64>) {
     }
 }
 
+fn extract_single_dynamic_display_id(val: &Value) -> Option<i64> {
+    let dyn_val = val.field("DynamicMap")?;
+    let mut distinct: Option<i64> = None;
+    let mut record = |v: &Value| -> bool {
+        let Some(id) = v.as_i64().filter(|&x| x > 0) else {
+            return true;
+        };
+        match distinct {
+            None => {
+                distinct = Some(id);
+                true
+            }
+            Some(prev) => prev == id,
+        }
+    };
+    match dyn_val {
+        Value::Map(entries) => {
+            for (_, v) in entries {
+                if !record(v) {
+                    return None;
+                }
+            }
+        }
+        Value::Obj(fields) => {
+            for (k, v) in fields {
+                if k != "$type" && k != "$type_id" && !record(v) {
+                    return None;
+                }
+            }
+        }
+        _ => return None,
+    }
+    distinct
+}
+
 fn walk_dialogue_graph(
     ctx: &LangContext<'_>,
     val: &Value,
-    opt_map: &BTreeMap<i64, i64>,
+    opt_map: &BTreeMap<i64, OptionEntry>,
     lookups: &RogueLookups<'_>,
     state: &mut DialogueWalkState,
     doc_hashes: &mut BTreeSet<u64>,
@@ -2838,13 +3206,21 @@ fn walk_dialogue_graph(
     );
 
     // Emit any remaining options present in Opt* not explicitly referenced in Act*
-    for (&opt_id, &disp_id) in opt_map {
+    for (&opt_id, entry) in opt_map {
         if seen_option_ids.contains(&opt_id) {
             continue;
         }
-        if let Some(rendered) =
-            render_option_display(ctx, disp_id, lookups, doc_hashes, used_option_displays)
-        {
+        if let Some(rendered) = render_option_display(
+            ctx,
+            Some(opt_id),
+            entry.display_id,
+            Some(entry),
+            lookups,
+            doc_hashes,
+            used_option_displays,
+            &mut state.used_dialogue_option,
+            &mut state.used_dynamic_display,
+        ) {
             state.used_option_display = true;
             state.choice_count += 1;
             state.lines.push(format!("> {rendered}"));
@@ -2865,7 +3241,7 @@ fn walk_dialogue_graph(
 fn walk_graph_node(
     ctx: &LangContext<'_>,
     val: &Value,
-    opt_map: &BTreeMap<i64, i64>,
+    opt_map: &BTreeMap<i64, OptionEntry>,
     lookups: &RogueLookups<'_>,
     state: &mut DialogueWalkState,
     doc_hashes: &mut BTreeSet<u64>,
@@ -2906,17 +3282,28 @@ fn walk_graph_node(
                     let mut emitted = false;
                     if let Some(rogue_opt_id) = first_i64(opt, &["RogueOptionID", "OptionID"]) {
                         seen_option_ids.insert(rogue_opt_id);
-                        let disp_id = opt_map
-                            .get(&rogue_opt_id)
-                            .copied()
-                            .or_else(|| first_i64(opt, &["DisplayID", "OptionDisplayID"]));
+                        let opt_entry = opt_map.get(&rogue_opt_id);
+                        let disp_id = opt_entry
+                            .map(|e| e.display_id)
+                            .or_else(|| first_i64(opt, &["DisplayID", "OptionDisplayID"]))
+                            .or_else(|| {
+                                lookups
+                                    .dialogue_options_by_id
+                                    .get(&rogue_opt_id)
+                                    .map(|(did, _)| *did)
+                                    .filter(|&did| did > 0)
+                            });
                         if let Some(did) = disp_id
                             && let Some(rendered) = render_option_display(
                                 ctx,
+                                Some(rogue_opt_id),
                                 did,
+                                opt_entry,
                                 lookups,
                                 doc_hashes,
                                 used_option_displays,
+                                &mut state.used_dialogue_option,
+                                &mut state.used_dynamic_display,
                             )
                         {
                             state.choice_count += 1;
@@ -3061,18 +3448,97 @@ fn resolve_talk_sentence(
     Some((speaker, text))
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn render_option_display(
     ctx: &LangContext<'_>,
+    opt_id: Option<i64>,
     disp_id: i64,
+    opt_entry: Option<&OptionEntry>,
     lookups: &RogueLookups<'_>,
     doc_hashes: &mut BTreeSet<u64>,
     used_option_displays: &mut HashSet<i64>,
+    used_dialogue_option: &mut bool,
+    used_dynamic_display: &mut bool,
 ) -> Option<String> {
+    const CLASSIC_SLOTS: [usize; 4] = [2, 5, 6, 7];
+
     let row = lookups.option_displays.get(&disp_id)?;
     used_option_displays.insert(disp_id);
 
+    // Build sparse 1-based placeholder map from RogueDialogueOption.ParamList and Opt*.DescValue*
+    let mut slots: BTreeMap<usize, ParamValue<'static>> = BTreeMap::new();
+
+    let table_params: Option<&[i64]> = opt_id
+        .and_then(|oid| lookups.dialogue_options_by_id.get(&oid))
+        .filter(|(_, p)| !p.is_empty())
+        .map(|(_, p)| p.as_slice())
+        .or_else(|| {
+            lookups
+                .unique_option_params_by_display
+                .get(&disp_id)
+                .map(Vec::as_slice)
+        });
+
+    if let Some(params) = table_params {
+        *used_dialogue_option = true;
+        if disp_id < 200_000 {
+            for (idx, &fp) in params.iter().take(CLASSIC_SLOTS.len()).enumerate() {
+                slots.insert(CLASSIC_SLOTS[idx], ParamValue::FixPoint(fp));
+            }
+        } else {
+            for (idx, &fp) in params.iter().enumerate() {
+                slots.insert(idx + 1, ParamValue::FixPoint(fp));
+            }
+        }
+    }
+
+    if let Some(entry) = opt_entry {
+        if disp_id < 200_000 {
+            for (idx, val_opt) in entry.desc_values.iter().enumerate() {
+                if let Some(v) = val_opt {
+                    slots.insert(CLASSIC_SLOTS[idx], ParamValue::Int(*v));
+                }
+            }
+        } else {
+            for (idx, val_opt) in entry.desc_values.iter().enumerate() {
+                if let Some(v) = val_opt {
+                    slots.entry(idx + 1).or_insert(ParamValue::Int(*v));
+                }
+            }
+        }
+    }
+
+    let dyn_text: Option<String> = opt_entry
+        .and_then(|e| e.single_dynamic_display_id)
+        .and_then(|dyn_id| lookups.dynamic_displays.get(&dyn_id).copied())
+        .and_then(|drow| {
+            let txt = resolve_first_text(
+                ctx,
+                drow,
+                &["ContentText", "DisplayContent", "Desc", "Text"],
+                doc_hashes,
+            )?;
+            if !txt.is_empty() {
+                *used_dynamic_display = true;
+            }
+            (!txt.is_empty()).then_some(txt)
+        });
+
+    let apply_params = |s: String| -> String {
+        let mut out = if slots.is_empty() {
+            s
+        } else {
+            expand_sparse_option_params(&s, &slots)
+        };
+        if let Some(ref dtxt) = dyn_text {
+            out = substitute_bare_string_params(&out, std::slice::from_ref(dtxt));
+        }
+        out
+    };
+
     let title =
         resolve_text_with_row_params(ctx, row, &["OptionTitle", "Title", "Name"], doc_hashes)
+            .map(apply_params)
             .unwrap_or_default();
     let desc = resolve_text_with_row_params(
         ctx,
@@ -3080,10 +3546,12 @@ fn render_option_display(
         &["OptionDesc", "Desc", "OptionContent"],
         doc_hashes,
     )
+    .map(apply_params)
     .unwrap_or_default();
 
     let mut extras = Vec::new();
-    for text in ctx.extract_all_value_texts_pure(row, doc_hashes) {
+    for raw_text in ctx.extract_all_value_texts_pure(row, doc_hashes) {
+        let text = apply_params(raw_text);
         if text != title && text != desc && !extras.contains(&text) {
             extras.push(text);
         }
@@ -3104,6 +3572,81 @@ fn render_option_display(
         }
     }
     (!combined.is_empty()).then_some(combined)
+}
+
+/// Substitutes only the 1-based `#N` / `#N[fmt]` / `#N[fmt]%` / `#N%` placeholders present in
+/// `slots`, leaving unpopulated runtime placeholders untouched and avoiding `*100` mangling on
+/// bare integer percentages (e.g. `DescValue = 50` for `#2%` -> `50%`).
+fn expand_sparse_option_params(input: &str, slots: &BTreeMap<usize, ParamValue<'_>>) -> String {
+    if slots.is_empty() || !input.contains('#') {
+        return input.to_owned();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'#'
+            && (i == 0
+                || !matches!(bytes[i - 1], b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'&'))
+        {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1
+                && let Ok(one_based) = input[i + 1..j].parse::<usize>()
+                && let Some(&pval) = slots.get(&one_based)
+            {
+                let mut k = j;
+                let mut fmt = ParamFormat::Minimal;
+                let mut has_bracket_fmt = false;
+                if k < bytes.len() && bytes[k] == b'[' {
+                    if let Some(rel_close) = input[k + 1..].find(']') {
+                        let spec = &input[k + 1..k + 1 + rel_close];
+                        fmt = match spec {
+                            "i" | "I" => ParamFormat::Integer,
+                            s if s.starts_with('f') || s.starts_with('F') => s[1..]
+                                .parse::<u8>()
+                                .map_or(ParamFormat::Minimal, ParamFormat::Fixed),
+                            _ => ParamFormat::Minimal,
+                        };
+                        has_bracket_fmt = true;
+                        k = k + 1 + rel_close + 1;
+                    }
+                }
+                let is_percent = k < bytes.len() && bytes[k] == b'%';
+                if is_percent {
+                    k += 1;
+                }
+
+                let formatted = match pval {
+                    ParamValue::Int(v) => {
+                        if is_percent {
+                            format!("{v}%")
+                        } else {
+                            v.to_string()
+                        }
+                    }
+                    ParamValue::FixPoint(raw)
+                        if is_percent && !has_bracket_fmt && fixpoint_to_f64(raw).abs() > 1.0 =>
+                    {
+                        format!("{}%", format_param_value(pval, fmt, false))
+                    }
+                    _ => format_param_value(pval, fmt, is_percent),
+                };
+                out.push_str(&formatted);
+                i = k;
+                continue;
+            }
+        }
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn render_maze_buff_desc(
@@ -3416,6 +3959,86 @@ mod tests {
                 "BakedConfig/Config/Level/RogueDialogue/RandomEvent/Curse/811010001.bytes"
             ),
             ("classic", 101)
+        );
+    }
+
+    #[test]
+    fn sparse_option_params_and_opt_map_extraction() {
+        // Classic SU (< 200000): #2 = DescValue, #5 = DescValue2, preserving runtime #1/#3/#4
+        let mut classic_slots = BTreeMap::new();
+        classic_slots.insert(2, ParamValue::Int(4));
+        classic_slots.insert(5, ParamValue::Int(2));
+        assert_eq!(
+            expand_sparse_option_params(
+                "挑戦に加わり、#2ラウンド以内に戦闘に勝利し、追加でコンポーネントを#5個獲得する（残り#4回）",
+                &classic_slots
+            ),
+            "挑戦に加わり、4ラウンド以内に戦闘に勝利し、追加でコンポーネントを2個獲得する（残り#4回）"
+        );
+
+        // Bare percentage with integer DescValue (no *100 mangling)
+        let mut pct_slots = BTreeMap::new();
+        pct_slots.insert(2, ParamValue::Int(50));
+        assert_eq!(
+            expand_sparse_option_params(
+                "すべてのキャラが残りHPを#2%失う。今回は#3[i]%の確率で失敗する",
+                &pct_slots
+            ),
+            "すべてのキャラが残りHPを50%失う。今回は#3[i]%の確率で失敗する"
+        );
+
+        // Divergent Universe (>= 200000): FixPoint 1-based #1[i]% and #2
+        let mut du_slots = BTreeMap::new();
+        du_slots.insert(
+            1,
+            ParamValue::FixPoint(hsr_text::f64_to_fixpoint_standard(0.20)),
+        );
+        du_slots.insert(
+            2,
+            ParamValue::FixPoint(hsr_text::f64_to_fixpoint_standard(3.0)),
+        );
+        assert_eq!(
+            expand_sparse_option_params(
+                "すべてのキャラが残りHPを#1[i]%失い、祝福を#2個獲得する",
+                &du_slots
+            ),
+            "すべてのキャラが残りHPを20%失い、祝福を3個獲得する"
+        );
+
+        // Collect DescValue..DescValue4 from Opt* AST
+        let opt_ast = Value::Obj(vec![(
+            "OptionList".to_owned(),
+            Value::List(vec![Value::Obj(vec![
+                ("OptionID".to_owned(), Value::UInt(113_710)),
+                ("DisplayID".to_owned(), Value::UInt(13_710)),
+                ("DescValue".to_owned(), Value::Int(4)),
+                ("DescValue2".to_owned(), Value::Int(2)),
+            ])]),
+        )]);
+        let mut opt_map = BTreeMap::new();
+        collect_option_display_mappings(&opt_ast, &mut opt_map);
+        assert_eq!(
+            opt_map.get(&113_710),
+            Some(&OptionEntry {
+                display_id: 13_710,
+                desc_values: [Some(4), Some(2), None, None],
+                single_dynamic_display_id: None,
+            })
+        );
+    }
+
+    #[test]
+    fn nous_sub_story_trigger_condition_expands_bounds_and_displays() {
+        let bounds = ["21".to_owned(), "40".to_owned()];
+        let part1 = substitute_bare_string_params(
+            "Have Cognition Value between #1 and #2 when defeating the boss in the Second Plane",
+            &bounds,
+        );
+        let part2 = substitute_bare_string_params("Difficulty 3 or higher", &bounds);
+        let combined = substitute_bare_string_params("#1 (#2)", &[part1, part2]);
+        assert_eq!(
+            combined,
+            "Have Cognition Value between 21 and 40 when defeating the boss in the Second Plane (Difficulty 3 or higher)"
         );
     }
 }

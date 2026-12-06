@@ -117,6 +117,7 @@ fn claim_book_tables(ctx: &LangContext<'_>) -> Vec<String> {
         "TarotWikiData",
         "TarotWikiSubdata",
         "TarotWikiChangeinfo",
+        "TarotWikiUnlockConditions",
     ] {
         ctx.claim_table(core);
     }
@@ -321,7 +322,8 @@ fn extract_book_series(ctx: &LangContext<'_>) -> Vec<Document> {
                 .unwrap_or_default();
 
             let mut item_name = String::new();
-            let mut item_extras: Vec<String> = Vec::new();
+            let mut item_desc = String::new();
+            let mut item_bg = String::new();
             if let Some(bid) = book_id
                 && let Some(item) = item_by_id.get(&bid).copied()
             {
@@ -333,39 +335,45 @@ fn extract_book_series(ctx: &LangContext<'_>) -> Vec<Document> {
                     .resolve_field(item, "ItemName", &mut doc_hashes)
                     .map(|s| s.trim().to_owned())
                     .unwrap_or_default();
-                let item_desc = ctx
+                item_desc = ctx
                     .resolve_field(item, "ItemDesc", &mut doc_hashes)
                     .map(|s| s.trim().to_owned())
                     .unwrap_or_default();
-                let item_bg = ctx
+                item_bg = ctx
                     .resolve_field(item, "ItemBGDesc", &mut doc_hashes)
                     .map(|s| s.trim().to_owned())
                     .unwrap_or_default();
+            }
 
-                if !item_desc.is_empty()
-                    && item_desc != vol_content
-                    && seen_paras.insert(item_desc.clone())
+            let heading = if vol_title.is_empty() {
+                item_name.clone()
+            } else {
+                vol_title.clone()
+            };
+
+            let clean_content = strip_leading_duplicate_heading(&vol_content, &heading);
+
+            let mut item_extras: Vec<String> = Vec::new();
+            for candidate in [item_desc, item_bg] {
+                if candidate.is_empty()
+                    || candidate == heading
+                    || candidate == vol_title
+                    || candidate == item_name
+                    || candidate == title
+                    || candidate == vol_content
+                    || candidate == clean_content
                 {
-                    item_extras.push(item_desc);
+                    continue;
                 }
-                if !item_bg.is_empty()
-                    && item_bg != vol_content
-                    && seen_paras.insert(item_bg.clone())
-                {
-                    item_extras.push(item_bg);
+                if seen_paras.insert(candidate.clone()) {
+                    item_extras.push(candidate);
                 }
             }
 
             // Skip empty volumes (fixes image-only albums like books/series/173!).
-            if vol_content.is_empty() && item_extras.is_empty() {
+            if clean_content.is_empty() && item_extras.is_empty() {
                 continue;
             }
-
-            let heading = if vol_title.is_empty() {
-                item_name
-            } else {
-                vol_title
-            };
 
             let mut vol_block = String::new();
             if !heading.is_empty() {
@@ -373,12 +381,12 @@ fn extract_book_series(ctx: &LangContext<'_>) -> Vec<Document> {
             }
             for extra in item_extras {
                 let _ = writeln!(vol_block, "{extra}");
-                if !vol_content.is_empty() {
+                if !clean_content.is_empty() {
                     vol_block.push('\n');
                 }
             }
-            if !vol_content.is_empty() {
-                let _ = writeln!(vol_block, "{vol_content}");
+            if !clean_content.is_empty() {
+                let _ = writeln!(vol_block, "{clean_content}");
             }
             let trimmed = vol_block.trim();
             if !trimmed.is_empty() {
@@ -439,10 +447,11 @@ fn extract_book_series(ctx: &LangContext<'_>) -> Vec<Document> {
                 source_files.insert(p.to_owned());
             }
             book_ids.push(bid);
-            if !vt.is_empty() && !vc.is_empty() {
-                blocks.push(format!("## {vt}\n{vc}"));
-            } else if !vc.is_empty() {
-                blocks.push(vc);
+            let clean_vc = strip_leading_duplicate_heading(&vc, &vt);
+            if !vt.is_empty() && !clean_vc.is_empty() {
+                blocks.push(format!("## {vt}\n{clean_vc}"));
+            } else if !clean_vc.is_empty() {
+                blocks.push(clean_vc);
             } else {
                 blocks.push(format!("## {vt}"));
             }
@@ -471,10 +480,10 @@ fn extract_book_series(ctx: &LangContext<'_>) -> Vec<Document> {
             }
             book_ids.push(*bid);
             let mut paras = Vec::new();
-            if !idesc.is_empty() {
+            if !idesc.is_empty() && idesc != iname {
                 paras.push(idesc);
             }
-            if !ibg.is_empty() && !paras.iter().any(|p| p == &ibg) {
+            if !ibg.is_empty() && ibg != iname && !paras.iter().any(|p| p == &ibg) {
                 paras.push(ibg);
             }
             if !iname.is_empty() && !paras.is_empty() {
@@ -1214,6 +1223,16 @@ fn extract_as_ive_written(
         .iter()
         .filter_map(|r| Some((r.field("ChangeID")?.as_i64()?, r)))
         .collect();
+    let wiki_unlock_by_id: HashMap<i64, &Value> = repo
+        .rows("TarotWikiUnlockConditions")
+        .iter()
+        .filter_map(|r| Some((r.field("UnlockID")?.as_i64()?, r)))
+        .collect();
+    let main_missions_by_id: HashMap<i64, &Value> = repo
+        .rows_with_ld("MainMission")
+        .into_iter()
+        .filter_map(|r| Some((r.field("MainMissionID")?.as_i64()?, r)))
+        .collect();
 
     let mut consumed_wiki_data: HashSet<i64> = HashSet::new();
     let mut consumed_wiki_sub: HashSet<i64> = HashSet::new();
@@ -1237,6 +1256,7 @@ fn extract_as_ive_written(
         let progress = tl.field("Progress").and_then(Value::as_f64);
 
         let mut phase_sections: Vec<String> = Vec::new();
+        let mut revisions_meta: Vec<serde_json::Value> = Vec::new();
 
         if let Some(data_ids) = tl.field("DataList").and_then(Value::as_list) {
             for dv in data_ids {
@@ -1275,10 +1295,13 @@ fn extract_as_ive_written(
                     &ddetails,
                     "##",
                     &wiki_change_by_id,
+                    &wiki_unlock_by_id,
+                    &main_missions_by_id,
                     &mut consumed_wiki_change,
                     &mut doc_hashes,
                     &mut source_files,
                     &mut section_blocks,
+                    &mut revisions_meta,
                 );
 
                 if let Some(sub_ids) = drow.field("SubdataList").and_then(Value::as_list) {
@@ -1316,10 +1339,13 @@ fn extract_as_ive_written(
                             &sdetails,
                             "###",
                             &wiki_change_by_id,
+                            &wiki_unlock_by_id,
+                            &main_missions_by_id,
                             &mut consumed_wiki_change,
                             &mut doc_hashes,
                             &mut source_files,
                             &mut section_blocks,
+                            &mut revisions_meta,
                         );
                     }
                 }
@@ -1355,6 +1381,7 @@ fn extract_as_ive_written(
                 "timeline_id": tl_id,
                 "progress": progress,
                 "section_count": phase_sections.len(),
+                "revisions": revisions_meta,
             })),
         );
     }
@@ -1750,6 +1777,7 @@ fn extract_as_ive_written(
             "TarotWikiData",
             "TarotWikiSubdata",
             "TarotWikiChangeinfo",
+            "TarotWikiUnlockConditions",
         ]
         .into_iter()
         .collect();
@@ -1814,6 +1842,100 @@ fn extract_as_ive_written(
     Ok(docs)
 }
 
+/// Strips a redundant leading line from `content` when it equals `heading` (after trimming)
+/// and further non-empty content lines follow.
+fn strip_leading_duplicate_heading(content: &str, heading: &str) -> String {
+    let trimmed_heading = heading.trim();
+    if trimmed_heading.is_empty() {
+        return content.trim().to_owned();
+    }
+    let trimmed = content.trim();
+    let mut lines = trimmed.lines();
+    let Some(first_line) = lines.next() else {
+        return String::new();
+    };
+    if first_line.trim() != trimmed_heading {
+        return trimmed.to_owned();
+    }
+    let rest: Vec<&str> = lines.collect();
+    if rest.iter().any(|l| !l.trim().is_empty()) {
+        rest.join("\n").trim().to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Filters a full-snapshot revision string down to only novel lines not already present in
+/// `seen_lines`, preserving paragraph breaks and adding newly emitted lines to `seen_lines`
+/// after scanning the revision.
+fn filter_novel_revision_text(rev_text: &str, seen_lines: &mut HashSet<String>) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut new_keys: Vec<String> = Vec::new();
+    let mut pending_blank = false;
+
+    for raw_line in rev_text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if !kept.is_empty() {
+                pending_blank = true;
+            }
+            continue;
+        }
+        if seen_lines.contains(trimmed) {
+            continue;
+        }
+        if pending_blank && !kept.is_empty() {
+            kept.push("");
+        }
+        pending_blank = false;
+        kept.push(trimmed);
+        new_keys.push(trimmed.to_owned());
+    }
+
+    for k in new_keys {
+        seen_lines.insert(k);
+    }
+
+    kept.join("\n").trim().to_owned()
+}
+
+/// Resolves the `MainMissionID` referenced by a `TarotWikiUnlockConditions` row (`Type == 1`
+/// holds `MainMissionID`; `Type == 7` holds `SubMissionID`, where `SubMissionID / 100` is the
+/// owning `MainMissionID`).
+fn resolve_wiki_unlock_mission_id(
+    unlock_row: &Value,
+    main_missions_by_id: &HashMap<i64, &Value>,
+) -> Option<i64> {
+    let conds = unlock_row.field("Conditions").and_then(Value::as_list)?;
+    for cond in conds {
+        let cond_type = cond.field("Type").and_then(Value::as_i64).unwrap_or(0);
+        let raw_param = cond.field("Param").and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str()?.trim().parse::<i64>().ok())
+        });
+        let Some(param) = raw_param else {
+            continue;
+        };
+        if param <= 0 {
+            continue;
+        }
+        if cond_type == 7 {
+            let mm_id = param / 100;
+            if main_missions_by_id.contains_key(&mm_id) {
+                return Some(mm_id);
+            }
+        } else if main_missions_by_id.contains_key(&param) {
+            return Some(param);
+        } else {
+            let mm_id = param / 100;
+            if main_missions_by_id.contains_key(&mm_id) {
+                return Some(mm_id);
+            }
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_wiki_changes(
     ctx: &LangContext<'_>,
@@ -1822,14 +1944,26 @@ fn append_wiki_changes(
     base_details: &str,
     heading_prefix: &str,
     wiki_change_by_id: &HashMap<i64, &Value>,
+    wiki_unlock_by_id: &HashMap<i64, &Value>,
+    main_missions_by_id: &HashMap<i64, &Value>,
     consumed_wiki_change: &mut HashSet<i64>,
     doc_hashes: &mut BTreeSet<u64>,
     source_files: &mut BTreeSet<String>,
     out_blocks: &mut Vec<String>,
+    revisions_meta: &mut Vec<serde_json::Value>,
 ) {
     let Some(cids) = row.field("ChangeID").and_then(Value::as_list) else {
         return;
     };
+
+    let mut seen_lines: HashSet<String> = base_details
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let mut current_title = base_title.to_owned();
+
     for cv in cids {
         let Some(cid) = cv.as_i64() else {
             continue;
@@ -1849,18 +1983,58 @@ fn append_wiki_changes(
             .resolve_field(crow, "NewDetails", doc_hashes)
             .map(|s| s.trim().to_owned())
             .unwrap_or_default();
-        if ndetails.is_empty() && ntitle.is_empty() {
+
+        let unlock_id = crow.field("UnlockID").and_then(Value::as_i64);
+        let mut mission_id: Option<i64> = None;
+        let mut mission_name = String::new();
+        if let Some(uid) = unlock_id
+            && let Some(&urow) = wiki_unlock_by_id.get(&uid)
+        {
+            if let Some(p) = ctx.repo().baked_path("TarotWikiUnlockConditions") {
+                source_files.insert(p.to_owned());
+            }
+            if let Some(mm_id) = resolve_wiki_unlock_mission_id(urow, main_missions_by_id) {
+                mission_id = Some(mm_id);
+                if let Some(&mm_row) = main_missions_by_id.get(&mm_id) {
+                    for p in ctx.repo().baked_paths_with_ld("MainMission") {
+                        source_files.insert(p.to_owned());
+                    }
+                    mission_name = ctx
+                        .resolve_field(mm_row, "Name", doc_hashes)
+                        .map(|s| s.trim().to_owned())
+                        .unwrap_or_default();
+                }
+            }
+        }
+
+        revisions_meta.push(json!({
+            "change_id": cid,
+            "unlock_id": unlock_id,
+            "mission_id": mission_id,
+            "mission_name": mission_name,
+        }));
+
+        let title_changed = !ntitle.is_empty() && ntitle != current_title;
+        let novel_details = filter_novel_revision_text(&ndetails, &mut seen_lines);
+        if !title_changed && novel_details.is_empty() {
             continue;
         }
-        if ndetails == base_details && (ntitle.is_empty() || ntitle == base_title) {
-            continue;
+        if title_changed {
+            current_title.clone_from(&ntitle);
         }
-        if !ntitle.is_empty() && ntitle != base_title && !ndetails.is_empty() {
-            out_blocks.push(format!("{heading_prefix} {ntitle}\n{ndetails}"));
-        } else if !ndetails.is_empty() {
-            out_blocks.push(ndetails);
-        } else if !ntitle.is_empty() && ntitle != base_title {
-            out_blocks.push(format!("{heading_prefix} {ntitle}"));
+
+        let mut parts: Vec<String> = Vec::new();
+        if title_changed {
+            parts.push(format!("{heading_prefix} {ntitle}"));
+        }
+        if !mission_name.is_empty() {
+            parts.push(format!("#### {mission_name}"));
+        }
+        if !novel_details.is_empty() {
+            parts.push(novel_details);
+        }
+        if !parts.is_empty() {
+            out_blocks.push(parts.join("\n"));
         }
     }
 }
@@ -2084,5 +2258,71 @@ mod tests {
         let mut tsids = Vec::new();
         collect_talk_sentence_ids(&cfg, &mut tsids);
         assert_eq!(tsids, vec![401_310_101]);
+    }
+
+    #[test]
+    fn strip_leading_duplicate_heading_only_when_body_follows() {
+        assert_eq!(
+            strip_leading_duplicate_heading(
+                "Letter to All\n\nGreetings everyone.\nBody line.",
+                "Letter to All"
+            ),
+            "Greetings everyone.\nBody line."
+        );
+        // If content is ONLY the heading, keep it intact.
+        assert_eq!(
+            strip_leading_duplicate_heading("Letter to All", "Letter to All"),
+            "Letter to All"
+        );
+        // If line 1 differs from heading, leave untouched.
+        assert_eq!(
+            strip_leading_duplicate_heading("First paragraph\nSecond.", "Different Heading"),
+            "First paragraph\nSecond."
+        );
+    }
+
+    #[test]
+    fn filter_novel_revision_text_deduplicates_base_and_prior_revisions() {
+        let mut seen: HashSet<String> = ["Line A".to_owned(), "Line B".to_owned()]
+            .into_iter()
+            .collect();
+        let rev1 = "Line A\nLine B\n\nUpdate 1";
+        assert_eq!(filter_novel_revision_text(rev1, &mut seen), "Update 1");
+        let rev2 = "Line A\nLine B\nUpdate 1\nUpdate 2";
+        assert_eq!(filter_novel_revision_text(rev2, &mut seen), "Update 2");
+        // Identical snapshot yields empty
+        assert_eq!(filter_novel_revision_text(rev2, &mut seen), "");
+    }
+
+    #[test]
+    fn resolve_wiki_unlock_mission_id_handles_type_1_and_type_7() {
+        let dummy = Value::Null;
+        let mut missions = HashMap::new();
+        missions.insert(1_040_612, &dummy);
+        missions.insert(1_043_710, &dummy);
+
+        let u_type7 = Value::Obj(vec![(
+            "Conditions".to_owned(),
+            Value::List(vec![Value::Obj(vec![
+                ("Type".to_owned(), Value::Int(7)),
+                ("Param".to_owned(), Value::Str("104061221".to_owned())),
+            ])]),
+        )]);
+        assert_eq!(
+            resolve_wiki_unlock_mission_id(&u_type7, &missions),
+            Some(1_040_612)
+        );
+
+        let u_type1 = Value::Obj(vec![(
+            "Conditions".to_owned(),
+            Value::List(vec![Value::Obj(vec![
+                ("Type".to_owned(), Value::Int(1)),
+                ("Param".to_owned(), Value::Str("1043710".to_owned())),
+            ])]),
+        )]);
+        assert_eq!(
+            resolve_wiki_unlock_mission_id(&u_type1, &missions),
+            Some(1_043_710)
+        );
     }
 }
