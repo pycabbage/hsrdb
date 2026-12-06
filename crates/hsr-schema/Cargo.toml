@@ -1,0 +1,20 @@
+[package]
+name = "hsr-schema"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+hsr-il2cpp.workspace = true
+iced-x86.workspace = true
+rayon.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+xxhash-rust.workspace = true
+zstd.workspace = true
+
+[lints]
+workspace = true

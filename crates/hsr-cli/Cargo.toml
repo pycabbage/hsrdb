@@ -1,0 +1,28 @@
+[package]
+name = "hsr-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hsrdb"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hsr-asb.workspace = true
+hsr-designdata.workspace = true
+hsr-dispatch.workspace = true
+hsr-extractor.workspace = true
+hsr-il2cpp.workspace = true
+hsr-schema.workspace = true
+hsr-text.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

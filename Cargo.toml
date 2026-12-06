@@ -1,0 +1,65 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/hsr-il2cpp",
+    "crates/hsr-schema",
+    "crates/hsr-designdata",
+    "crates/hsr-dispatch",
+    "crates/hsr-text",
+    "crates/hsr-asb",
+    "crates/hsr-extractor",
+    "crates/hsr-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Internal crates
+hsr-il2cpp = { path = "crates/hsr-il2cpp" }
+hsr-schema = { path = "crates/hsr-schema" }
+hsr-designdata = { path = "crates/hsr-designdata" }
+hsr-dispatch = { path = "crates/hsr-dispatch" }
+hsr-text = { path = "crates/hsr-text" }
+hsr-asb = { path = "crates/hsr-asb" }
+hsr-extractor = { path = "crates/hsr-extractor" }
+
+# Shared external crates (OS-independent across Windows / Linux / macOS)
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+iced-x86 = { version = "1", default-features = false, features = ["std", "decoder"] }
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode", "checked-decode"] }
+md-5 = "0.10"
+oozextract = "0.5"
+rayon = "1"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-normalization = "0.1"
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
+zstd = "0.13"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+module_name_repetitions = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"

@@ -1,0 +1,20 @@
+[package]
+name = "hsr-asb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+lz4_flex.workspace = true
+oozextract.workspace = true
+rayon.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+xxhash-rust.workspace = true
+zstd.workspace = true
+
+[lints]
+workspace = true

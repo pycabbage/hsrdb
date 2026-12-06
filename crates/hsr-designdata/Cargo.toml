@@ -1,0 +1,20 @@
+[package]
+name = "hsr-designdata"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+hsr-il2cpp.workspace = true
+hsr-schema.workspace = true
+rayon.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+xxhash-rust.workspace = true
+
+[lints]
+workspace = true
